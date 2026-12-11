@@ -1,0 +1,98 @@
+stages: [build, upload]
+
+variables:
+  BIN: nx-fusion
+  S3_BUCKET: nx-fusion-builds
+  AWS_ENDPOINT_URL: "https://s3.lowkeydevel.com"
+  AWS_REGION: "garage"
+
+# Shared rules: every push to main builds (so breakage shows early), and a
+# version tag builds and publishes the zips.
+.build_rules:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+
+linux-x64:
+  stage: build
+  image: rust:1-bookworm
+  extends: .build_rules
+  variables:
+    PLATFORM: linux-x64
+    TARGET: x86_64-unknown-linux-gnu
+    EXE_SUFFIX: ""
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends zip pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev libasound2-dev libssl-dev
+  script:
+    - cargo build --release --locked --target $TARGET
+    - sh scripts/package.sh
+  artifacts:
+    paths: ["*.zip"]
+    expire_in: 1 week
+
+# Windows builds must run on a Windows runner: GPUI compiles its shaders with
+# the Windows DXBC compiler, which a Linux cross-build cannot produce.
+win-x64:
+  stage: build
+  tags: [windows]
+  extends: .build_rules
+  variables:
+    PLATFORM: win-x64
+  script:
+    - cargo build --release --locked
+    - |
+      $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+      New-Item -ItemType Directory -Force dist | Out-Null
+      Copy-Item target/release/nx-fusion.exe, README.md dist/
+      Compress-Archive -Path dist/* -DestinationPath "nx-fusion-$PLATFORM-v$version.zip" -Force
+  artifacts:
+    paths: ["*.zip"]
+    expire_in: 1 week
+
+# macOS builds need a runner with the `macos` tag (a Mac with Xcode installed).
+mac-arm64:
+  stage: build
+  tags: [macos]
+  extends: .build_rules
+  variables:
+    PLATFORM: osx-arm64
+    TARGET: aarch64-apple-darwin
+    EXE_SUFFIX: ""
+  script:
+    - rustup target add $TARGET
+    - cargo build --release --locked --target $TARGET
+    - sh scripts/package.sh
+  artifacts:
+    paths: ["*.zip"]
+    expire_in: 1 week
+
+mac-x64:
+  stage: build
+  tags: [macos]
+  extends: .build_rules
+  variables:
+    PLATFORM: osx-x64
+    TARGET: x86_64-apple-darwin
+    EXE_SUFFIX: ""
+  script:
+    - rustup target add $TARGET
+    - cargo build --release --locked --target $TARGET
+    - sh scripts/package.sh
+  artifacts:
+    paths: ["*.zip"]
+    expire_in: 1 week
+
+upload:
+  stage: upload
+  image: alpine:latest
+  dependencies: [linux-x64, win-x64, mac-arm64, mac-x64]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+  script:
+    - apk add aws-cli
+    - |
+      for zip in *.zip; do
+        echo "Uploading $zip"
+        aws s3 cp "$zip" "s3://$S3_BUCKET/$zip" --endpoint-url "$AWS_ENDPOINT_URL"
+      done

@@ -698,6 +698,7 @@ impl App {
                         div()
                             .flex()
                             .gap_2()
+                            .child(pill(concat!("v", env!("CARGO_PKG_VERSION")), AMBER))
                             .child(pill("nstool engine", VIOLET))
                             .child(pill("any base / update / DLC", CYAN)),
                     ),

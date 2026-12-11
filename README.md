@@ -193,6 +193,29 @@ Exit code `0` means the tree was produced **and verified**.
 
 ---
 
+## Releases and prebuilt downloads
+
+Each version tag (`v1.2.1`, ...) makes GitLab CI build the app for every
+supported platform and upload the zips to the `nx-fusion-builds` bucket:
+
+| File | Platform |
+|---|---|
+| `nx-fusion-win-x64-v<version>.zip` | Windows 10/11, 64-bit |
+| `nx-fusion-linux-x64-v<version>.zip` | Linux, 64-bit |
+| `nx-fusion-osx-arm64-v<version>.zip` | Apple silicon Macs (M1 and later) |
+| `nx-fusion-osx-x64-v<version>.zip` | Intel Macs |
+
+The version shown in the app header (`v1.2.1`) is the same number as the
+file name. Pushes to `main` also build all four so breakage shows early, but
+only tags upload.
+
+To publish a release: bump `version` in `Cargo.toml`, commit, then
+`git tag v<version>` and `git push origin main --tags`.
+
+The CI variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (masked) must
+be set in GitLab for the upload job. The macOS jobs need a runner tagged
+`macos` on a Mac with Xcode installed.
+
 ## Building from source
 
 Requirements: Rust stable 1.95+ (the minimum for GPUI CE; tested with 1.98), and
