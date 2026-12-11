@@ -5,6 +5,8 @@ variables:
   S3_BUCKET: nx-fusion-builds
   AWS_ENDPOINT_URL: "https://s3.lowkeydevel.com"
   AWS_REGION: "garage"
+  # GPUI is large: fewer parallel rustc processes keeps peak memory under the runner's limit.
+  CARGO_BUILD_JOBS: "2"
 
 # Shared rules: every push to main builds (so breakage shows early), and a
 # version tag builds and publishes the zips.
@@ -21,6 +23,9 @@ linux-x64:
     PLATFORM: linux-x64
     TARGET: x86_64-unknown-linux-gnu
     EXE_SUFFIX: ""
+    # Kubernetes executor: the default pod limit was OOMKilled (exit 137).
+    KUBERNETES_MEMORY_REQUEST: "4Gi"
+    KUBERNETES_MEMORY_LIMIT: "8Gi"
   before_script:
     - apt-get update
     - apt-get install -y --no-install-recommends zip pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev libasound2-dev libssl-dev
