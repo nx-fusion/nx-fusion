@@ -1,15 +1,23 @@
-//! The desktop UI.
+//! The desktop UI, built on GPUI (Zed's GPU-accelerated UI framework).
+//!
+//! GPUI has no text field, checkbox or progress widget of its own, so the few
+//! controls this app needs are small helpers at the bottom of this file.
+//! Anything slow (file dialogs, nstool probing, the merge itself) runs on a
+//! worker thread and reports back through a channel that the UI polls.
 
 use crate::download::{self, NSTOOL_VERSION};
 use crate::nstool::Nstool;
 use crate::pipeline::{self, Config, Event, Report};
 use crate::probe::Probe;
 use crate::settings::{self, Settings};
-use eframe::egui;
-use egui::{Color32, RichText, Stroke};
+use gpui::{
+    div, prelude::*, px, relative, rgb, rgb_to_hsla, size, Bounds, ClickEvent, Context,
+    ExternalPaths, FocusHandle, FontWeight, Hsla, KeyDownEvent, ScrollHandle, Stateful,
+    TitlebarOptions, Window, WindowBounds, WindowOptions,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,18 +25,26 @@ use std::time::{Duration, Instant};
 // Palette
 // ---------------------------------------------------------------------------
 
-const BG: Color32 = Color32::from_rgb(0x0A, 0x0E, 0x17);
-const CARD: Color32 = Color32::from_rgb(0x13, 0x1B, 0x2A);
-const CARD_DEEP: Color32 = Color32::from_rgb(0x0D, 0x13, 0x1F);
-const LINE: Color32 = Color32::from_rgb(0x21, 0x2E, 0x42);
-const TEXT: Color32 = Color32::from_rgb(0xE7, 0xEE, 0xF9);
-const MUTED: Color32 = Color32::from_rgb(0x8D, 0x9F, 0xB8);
-const CYAN: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
-const VIOLET: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
-const PINK: Color32 = Color32::from_rgb(0xF4, 0x72, 0xB6);
-const GREEN: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
-const RED: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
-const AMBER: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+const BG: u32 = 0x0A0E17;
+const CARD: u32 = 0x131B2A;
+const CARD_DEEP: u32 = 0x0D131F;
+const LINE: u32 = 0x212E42;
+const TEXT: u32 = 0xE7EEF9;
+const MUTED: u32 = 0x8D9FB8;
+const CYAN: u32 = 0x22D3EE;
+const VIOLET: u32 = 0xA78BFA;
+const PINK: u32 = 0xF472B6;
+const GREEN: u32 = 0x34D399;
+const RED: u32 = 0xF87171;
+const AMBER: u32 = 0xFBBF24;
+
+fn c(hex: u32) -> Hsla {
+    rgb_to_hsla(rgb(hex))
+}
+
+fn alpha(hex: u32, a: f32) -> Hsla {
+    Hsla { alpha: a, ..c(hex) }
+}
 
 fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -41,7 +57,7 @@ fn human(bytes: u64) -> String {
     format!("{v:.2} {}", UNITS[u])
 }
 
-fn file_size(path: &PathBuf) -> u64 {
+fn file_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
@@ -56,48 +72,9 @@ fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = CARD;
-    visuals.extreme_bg_color = CARD_DEEP;
-    visuals.faint_bg_color = CARD;
-    visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = CYAN.gamma_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0, CYAN);
-    visuals.widgets.noninteractive.bg_fill = CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x1A, 0x24, 0x36);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x22, 0x30, 0x46);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, CYAN.gamma_multiply(0.6));
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x2A, 0x3B, 0x55);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, CYAN);
-
-    let mut style = egui::Style::default();
-    style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(13.5));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(11.5));
-    ctx.set_global_style(style);
-}
-
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
-
-struct CardOut {
-    rect: egui::Rect,
-    add: bool,
-}
 
 /// What a background file/folder dialog is being opened for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +88,54 @@ enum Pick {
     Keys,
 }
 
+/// The single-line text fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldId {
+    Out,
+    Work,
+    Nstool,
+    Keys,
+}
+
+/// The checkboxes.
+#[derive(Clone, Copy)]
+enum Toggle {
+    AutoName,
+    Atmosphere,
+    Separate,
+    Zip,
+    Verify,
+    Force,
+    KeepTemp,
+}
+
+/// Which input card a path belongs to. `Any` = dropped outside every card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Base,
+    Updates,
+    Addons,
+    Any,
+}
+
+impl Slot {
+    fn index(self) -> usize {
+        match self {
+            Slot::Base => 0,
+            Slot::Updates => 1,
+            Slot::Addons => 2,
+            Slot::Any => 3,
+        }
+    }
+}
+
+/// A path whose content type has been checked on a worker thread.
+struct Classified {
+    path: PathBuf,
+    kind: String,
+    requested: usize,
+}
+
 pub struct App {
     base: Vec<PathBuf>,
     updates: Vec<PathBuf>,
@@ -120,6 +145,7 @@ pub struct App {
     work: String,
     nstool: String,
     keys: String,
+    fields: [FocusHandle; 4],
 
     atmosphere: bool,
     separate_addons: bool,
@@ -128,9 +154,13 @@ pub struct App {
     keep_temp: bool,
     force: bool,
     auto_name: bool,
+    advanced_open: bool,
 
     saved: Settings,
     pick_rx: Option<Receiver<(Pick, Vec<PathBuf>)>>,
+    probe_tx: Sender<Classified>,
+    probe_rx: Receiver<Classified>,
+    pending_probes: usize,
     downloading: bool,
     dl_rx: Option<Receiver<download::Progress>>,
     dl_status: String,
@@ -147,15 +177,12 @@ pub struct App {
     result: Option<Report>,
     error: Option<String>,
 
-    base_rect: egui::Rect,
-    updates_rect: egui::Rect,
-    addons_rect: egui::Rect,
+    body_scroll: ScrollHandle,
+    log_scroll: ScrollHandle,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
-        theme(&cc.egui_ctx);
-
+    fn new(cx: &mut Context<Self>, initial: Vec<PathBuf>) -> Self {
         let st = settings::load();
         let out = if !st.out_parent.trim().is_empty() {
             st.out_parent.clone()
@@ -164,6 +191,7 @@ impl App {
                 .map(|d| d.join("merged").to_string_lossy().into_owned())
                 .unwrap_or_else(|_| "merged".to_string())
         };
+        let (probe_tx, probe_rx) = mpsc::channel();
 
         let mut app = Self {
             base: Vec::new(),
@@ -173,6 +201,12 @@ impl App {
             work: st.work_dir.clone(),
             nstool: st.nstool.clone(),
             keys: st.keys.clone(),
+            fields: [
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+            ],
             atmosphere: st.atmosphere,
             separate_addons: st.separate_addons,
             zip: st.zip,
@@ -180,8 +214,12 @@ impl App {
             keep_temp: st.keep_temp,
             force: st.force,
             auto_name: st.auto_name,
+            advanced_open: false,
             saved: st,
             pick_rx: None,
+            probe_tx,
+            probe_rx,
+            pending_probes: 0,
             downloading: false,
             dl_rx: None,
             dl_status: String::new(),
@@ -195,15 +233,30 @@ impl App {
             log: Vec::new(),
             result: None,
             error: None,
-            base_rect: egui::Rect::NOTHING,
-            updates_rect: egui::Rect::NOTHING,
-            addons_rect: egui::Rect::NOTHING,
+            body_scroll: ScrollHandle::new(),
+            log_scroll: ScrollHandle::new(),
         };
 
         // Files passed on the command line are routed by their own metadata.
-        app.add_paths(3, initial);
+        app.queue_paths(Slot::Any, initial);
+
+        // Drive background channels roughly 11 times a second for as long as the window lives.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(90))
+                .await;
+            if this.update(cx, |app, cx| app.tick(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+
         app
     }
+
+    // -----------------------------------------------------------------------
+    // Settings and text fields
+    // -----------------------------------------------------------------------
 
     fn snapshot(&self) -> Settings {
         Settings {
@@ -229,6 +282,60 @@ impl App {
         }
     }
 
+    fn field(&self, id: FieldId) -> &String {
+        match id {
+            FieldId::Out => &self.out,
+            FieldId::Work => &self.work,
+            FieldId::Nstool => &self.nstool,
+            FieldId::Keys => &self.keys,
+        }
+    }
+
+    fn field_mut(&mut self, id: FieldId) -> &mut String {
+        match id {
+            FieldId::Out => &mut self.out,
+            FieldId::Work => &mut self.work,
+            FieldId::Nstool => &mut self.nstool,
+            FieldId::Keys => &mut self.keys,
+        }
+    }
+
+    fn on_key(&mut self, id: FieldId, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+        if (m.control || m.platform) && key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.field_mut(id).push_str(text.trim());
+            }
+        } else if key == "backspace" {
+            self.field_mut(id).pop();
+        } else if !(m.control || m.platform || m.alt) {
+            if let Some(ch) = ev.keystroke.key_char.as_ref() {
+                self.field_mut(id).push_str(ch);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle(&mut self, t: Toggle) {
+        let flag = match t {
+            Toggle::AutoName => &mut self.auto_name,
+            Toggle::Atmosphere => &mut self.atmosphere,
+            Toggle::Separate => &mut self.separate_addons,
+            Toggle::Zip => &mut self.zip,
+            Toggle::Verify => &mut self.verify,
+            Toggle::Force => &mut self.force,
+            Toggle::KeepTemp => &mut self.keep_temp,
+        };
+        *flag = !*flag;
+    }
+
+    fn work_dir(&self) -> PathBuf {
+        non_empty(&self.work)
+            .map(PathBuf::from)
+            .unwrap_or_else(settings::default_work_dir)
+    }
+
     fn tool_pair(&self) -> Option<(PathBuf, PathBuf)> {
         pipeline::resolve_tools(
             non_empty(&self.nstool).map(PathBuf::from),
@@ -237,24 +344,15 @@ impl App {
         .ok()
     }
 
-    /// Ask nstool's metadata for the container type. Returns None when the
-    /// probe is unavailable, so the caller can fall back to the drop target.
-    fn probe_kind(&self, path: &Path) -> Option<String> {
-        if pipeline::is_xci(path) {
-            return Some("Application".to_string());
-        }
-        let (nt_exe, keys) = self.tool_pair()?;
-        let nt = Nstool::new(nt_exe, keys);
-        let root = non_empty(&self.work)
-            .map(PathBuf::from)
-            .unwrap_or_else(settings::default_work_dir);
-        Probe::new(&nt, root)
-            .classify(path)
-            .ok()
-            .map(|cnmt| cnmt.kind)
-    }
+    // -----------------------------------------------------------------------
+    // Adding files
+    // -----------------------------------------------------------------------
 
-    fn add_paths(&mut self, requested: usize, paths: Vec<PathBuf>) {
+    /// Check each path's content type on a worker thread. nstool can take a
+    /// while on a big NSP, so the UI never waits for it.
+    fn queue_paths(&mut self, slot: Slot, paths: Vec<PathBuf>) {
+        let tools = self.tool_pair();
+        let work = self.work_dir();
         for path in paths {
             let ext = path
                 .extension()
@@ -263,26 +361,138 @@ impl App {
             if ext != "xci" && ext != "nsp" {
                 continue;
             }
-            let kind = self.probe_kind(&path).unwrap_or_default();
-            match kind.as_str() {
-                "Application" => self.base = vec![path],
-                "Patch" => push_unique(&mut self.updates, path),
-                "AddOnContent" => push_unique(&mut self.addons, path),
-                _ => match requested {
-                    0 => self.base = vec![path],
-                    1 => push_unique(&mut self.updates, path),
-                    2 => push_unique(&mut self.addons, path),
-                    _ => {
-                        if self.base.is_empty() || ext == "xci" {
-                            self.base = vec![path];
-                        } else {
-                            push_unique(&mut self.updates, path);
-                        }
-                    }
-                },
-            }
+            let tx = self.probe_tx.clone();
+            let tools = tools.clone();
+            let work = work.clone();
+            self.pending_probes += 1;
+            std::thread::spawn(move || {
+                let kind = classify(tools, work, &path, ext == "xci");
+                let _ = tx.send(Classified {
+                    path,
+                    kind,
+                    requested: slot.index(),
+                });
+            });
         }
     }
+
+    fn place(&mut self, item: Classified) {
+        let Classified {
+            path,
+            kind,
+            requested,
+        } = item;
+        let is_xci = path
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("xci"))
+            .unwrap_or(false);
+        match kind.as_str() {
+            "Application" => self.base = vec![path],
+            "Patch" => push_unique(&mut self.updates, path),
+            "AddOnContent" => push_unique(&mut self.addons, path),
+            _ => match requested {
+                0 => self.base = vec![path],
+                1 => push_unique(&mut self.updates, path),
+                2 => push_unique(&mut self.addons, path),
+                _ => {
+                    if self.base.is_empty() || is_xci {
+                        self.base = vec![path];
+                    } else {
+                        push_unique(&mut self.updates, path);
+                    }
+                }
+            },
+        }
+    }
+
+    fn remove(&mut self, slot: Slot, i: usize) {
+        match slot {
+            Slot::Updates if i < self.updates.len() => {
+                self.updates.remove(i);
+            }
+            Slot::Addons if i < self.addons.len() => {
+                self.addons.remove(i);
+            }
+            _ => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Native dialogs (worker thread; macOS needs the main thread)
+    // -----------------------------------------------------------------------
+
+    fn open_dialog(&mut self, pick: Pick) {
+        if self.pick_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pick_rx = Some(rx);
+        let run = move || {
+            let dialog = rfd::FileDialog::new();
+            let paths: Vec<PathBuf> = match pick {
+                Pick::Base => dialog
+                    .set_title("Select the base game dump")
+                    .add_filter("Switch dump", &["xci", "nsp", "XCI", "NSP"])
+                    .pick_files()
+                    .unwrap_or_default(),
+                Pick::Updates => dialog
+                    .set_title("Select update .nsp files")
+                    .add_filter("NSP", &["nsp", "NSP"])
+                    .pick_files()
+                    .unwrap_or_default(),
+                Pick::Addons => dialog
+                    .set_title("Select add-on / DLC .nsp files")
+                    .add_filter("NSP", &["nsp", "NSP"])
+                    .pick_files()
+                    .unwrap_or_default(),
+                Pick::OutFolder => dialog
+                    .set_title("Choose the output folder")
+                    .pick_folder()
+                    .into_iter()
+                    .collect(),
+                Pick::WorkFolder => dialog
+                    .set_title("Choose the temporary work folder")
+                    .pick_folder()
+                    .into_iter()
+                    .collect(),
+                Pick::Nstool => dialog
+                    .set_title("Select nstool executable")
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
+                Pick::Keys => dialog
+                    .set_title("Select prod.keys")
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
+            };
+            (pick, paths)
+        };
+        if cfg!(target_os = "macos") {
+            let _ = tx.send(run());
+        } else {
+            std::thread::spawn(move || {
+                let _ = tx.send(run());
+            });
+        }
+    }
+
+    fn apply_pick(&mut self, pick: Pick, paths: Vec<PathBuf>) {
+        let first = || paths.first().map(|p| p.to_string_lossy().into_owned());
+        match pick {
+            Pick::Base => self.queue_paths(Slot::Base, paths.into_iter().take(1).collect()),
+            Pick::Updates => self.queue_paths(Slot::Updates, paths),
+            Pick::Addons => self.queue_paths(Slot::Addons, paths),
+            Pick::OutFolder => self.out = first().unwrap_or(self.out.clone()),
+            Pick::WorkFolder => self.work = first().unwrap_or(self.work.clone()),
+            Pick::Nstool => self.nstool = first().unwrap_or(self.nstool.clone()),
+            Pick::Keys => self.keys = first().unwrap_or(self.keys.clone()),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Background work
+    // -----------------------------------------------------------------------
 
     fn start_download(&mut self) {
         let (tx, rx) = mpsc::channel::<download::Progress>();
@@ -293,7 +503,9 @@ impl App {
     }
 
     fn poll_download(&mut self) {
-        let Some(rx) = self.dl_rx.as_ref() else { return };
+        let Some(rx) = self.dl_rx.as_ref() else {
+            return;
+        };
         let mut finished = false;
         while let Ok(event) = rx.try_recv() {
             match event {
@@ -323,108 +535,31 @@ impl App {
         }
     }
 
-    fn picker_open(&self) -> bool {
-        self.pick_rx.is_some()
-    }
-
-    /// Show a native dialog on a worker thread so the compositor never marks
-    /// the window as "not responding" while the picker is open.
-    fn spawn_picker<F>(&mut self, pick: Pick, f: F)
-    where
-        F: FnOnce() -> Vec<PathBuf> + Send + 'static,
-    {
-        if self.pick_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        self.pick_rx = Some(rx);
-        #[cfg(not(target_os = "macos"))]
-        std::thread::spawn(move || {
-            let _ = tx.send((pick, f()));
-        });
-        #[cfg(target_os = "macos")]
-        {
-            // AppKit dialogs must run on the main thread.
-            let _ = tx.send((pick, f()));
-        }
-    }
-
-    fn pick_files(&mut self, pick: Pick, title: &'static str) {
-        self.spawn_picker(pick, move || {
-            rfd::FileDialog::new()
-                .set_title(title)
-                .add_filter("Switch dump", &["xci", "nsp", "XCI", "NSP"])
-                .pick_files()
-                .unwrap_or_default()
-        });
-    }
-
-    fn pick_any_file(&mut self, pick: Pick, title: &'static str) {
-        self.spawn_picker(pick, move || {
-            rfd::FileDialog::new()
-                .set_title(title)
-                .pick_file()
-                .into_iter()
-                .collect()
-        });
-    }
-
-    fn pick_folder(&mut self, pick: Pick, title: &'static str) {
-        self.spawn_picker(pick, move || {
-            rfd::FileDialog::new()
-                .set_title(title)
-                .pick_folder()
-                .into_iter()
-                .collect()
-        });
-    }
-
     fn poll_pick(&mut self) {
-        let Some(rx) = self.pick_rx.as_ref() else { return };
+        let Some(rx) = self.pick_rx.as_ref() else {
+            return;
+        };
         if let Ok((pick, paths)) = rx.try_recv() {
             self.pick_rx = None;
             self.apply_pick(pick, paths);
         }
     }
 
-    fn apply_pick(&mut self, pick: Pick, paths: Vec<PathBuf>) {
-        match pick {
-            Pick::Base => self.add_paths(0, paths.into_iter().take(1).collect()),
-            Pick::Updates => self.add_paths(1, paths),
-            Pick::Addons => self.add_paths(2, paths),
-            Pick::OutFolder => {
-                if let Some(p) = paths.into_iter().next() {
-                    self.out = p.to_string_lossy().into_owned();
-                }
-            }
-            Pick::WorkFolder => {
-                if let Some(p) = paths.into_iter().next() {
-                    self.work = p.to_string_lossy().into_owned();
-                }
-            }
-            Pick::Nstool => {
-                if let Some(p) = paths.into_iter().next() {
-                    self.nstool = p.to_string_lossy().into_owned();
-                }
-            }
-            Pick::Keys => {
-                if let Some(p) = paths.into_iter().next() {
-                    self.keys = p.to_string_lossy().into_owned();
-                }
-            }
-        }
-    }
-
     fn poll(&mut self) {
         let Some(rx) = self.rx.as_ref() else { return };
         let mut finished = false;
+        let mut scrolled = false;
         while let Ok(event) = rx.try_recv() {
             match event {
                 Event::Stage(s) => {
                     self.stage = s;
                     self.log.push(String::new());
+                    scrolled = true;
                 }
-                Event::Log(l) => self.log.push(l),
+                Event::Log(l) => {
+                    self.log.push(l);
+                    scrolled = true;
+                }
                 Event::Progress { done, total, label } => {
                     self.done = done;
                     self.total = total;
@@ -450,6 +585,22 @@ impl App {
         if self.log.len() > 900 {
             self.log.drain(0..300);
         }
+        if scrolled {
+            self.log_scroll.scroll_to_bottom();
+        }
+    }
+
+    /// Runs every 90 ms: drains worker channels and redraws.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        while let Ok(item) = self.probe_rx.try_recv() {
+            self.pending_probes = self.pending_probes.saturating_sub(1);
+            self.place(item);
+        }
+        self.poll_pick();
+        self.poll();
+        self.poll_download();
+        self.persist_settings();
+        cx.notify();
     }
 
     fn start(&mut self) {
@@ -511,380 +662,498 @@ impl App {
     // Sections
     // -----------------------------------------------------------------------
 
-    fn header(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let (bar, _) = ui.allocate_exact_size(egui::vec2(7.0, 42.0), egui::Sense::hover());
-            ui.painter().rect_filled(bar, 3.5, CYAN);
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("NX FUSION")
-                        .size(31.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.label(
-                    RichText::new(
-                        "base game + updates + add-ons  ->  one merged exefs/ + romfs/ tree",
+    fn header(&self) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .px(px(20.))
+            .pt(px(14.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().w(px(7.)).h(px(42.)).rounded(px(3.5)).bg(c(CYAN)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(31.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c(0xFFFFFF))
+                                    .child("NX FUSION"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(c(MUTED))
+                                    .child("base game + updates + add-ons  ->  one merged exefs/ + romfs/ tree"),
+                            ),
                     )
-                    .size(12.5)
-                    .color(MUTED),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.pill(ui, "nstool engine", VIOLET);
-                self.pill(ui, "any base / update / DLC", CYAN);
-            });
-        });
-        ui.add_space(4.0);
-        let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 2.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 1.0, CYAN.gamma_multiply(0.55));
-        ui.add_space(10.0);
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(pill("nstool engine", VIOLET))
+                            .child(pill("any base / update / DLC", CYAN)),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(8.))
+                    .h(px(2.))
+                    .w_full()
+                    .rounded(px(1.))
+                    .bg(alpha(CYAN, 0.55)),
+            )
     }
 
-    fn pill(&self, ui: &mut egui::Ui, text: &str, color: Color32) {
-        let galley =
-            ui.painter()
-                .layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), color);
-        let pad = egui::vec2(9.0, 4.0);
-        let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 9.0, color.gamma_multiply(0.12));
-        ui.painter().galley(rect.min + pad, galley, color);
-    }
-
-    fn inputs(&mut self, ui: &mut egui::Ui) {
-        let base = input_card(
-            ui,
+    fn inputs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let base = self.input_card(
+            cx,
+            Slot::Base,
             "1   BASE GAME",
             "the .xci or .nsp you own",
             CYAN,
-            &mut self.base,
+            &self.base,
             true,
         );
-        self.base_rect = base.rect;
-        if base.add && !self.picker_open() {
-            self.pick_files(Pick::Base, "Select the base game dump");
-        }
-
-        ui.add_space(4.0);
-        let updates = input_card(
-            ui,
+        let updates = self.input_card(
+            cx,
+            Slot::Updates,
             "2   UPDATES",
             "add every update .nsp you have - newest wins",
             VIOLET,
-            &mut self.updates,
+            &self.updates,
             false,
         );
-        self.updates_rect = updates.rect;
-        if updates.add && !self.picker_open() {
-            self.pick_files(Pick::Updates, "Select update .nsp files");
-        }
-
-        ui.add_space(4.0);
-        let addons = input_card(
-            ui,
+        let addons = self.input_card(
+            cx,
+            Slot::Addons,
             "3   ADD-ON CONTENT",
             "DLC .nsp files - add as many as you need",
             PINK,
-            &mut self.addons,
+            &self.addons,
             false,
         );
-        self.addons_rect = addons.rect;
-        if addons.add && !self.picker_open() {
-            self.pick_files(Pick::Addons, "Select add-on / DLC .nsp files");
-        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(base)
+            .child(updates)
+            .child(addons)
     }
 
-    fn handle_drops(&mut self, ui: &egui::Ui) {
-        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        });
-        if dropped.is_empty() {
-            return;
-        }
+    fn input_card(
+        &self,
+        cx: &mut Context<Self>,
+        slot: Slot,
+        title: &'static str,
+        hint: &'static str,
+        accent: u32,
+        files: &[PathBuf],
+        single: bool,
+    ) -> impl IntoElement {
+        let add = self
+            .btn(("add", slot.index()), "+ Add", accent, accent, 0.10, 0.55)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let pick = match slot {
+                    Slot::Base => Pick::Base,
+                    Slot::Updates => Pick::Updates,
+                    _ => Pick::Addons,
+                };
+                this.open_dialog(pick);
+                cx.notify();
+            }));
 
-        let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
-        let target = pointer.and_then(|p| {
-            if self.base_rect.contains(p) {
-                Some(0)
-            } else if self.updates_rect.contains(p) {
-                Some(1)
-            } else if self.addons_rect.contains(p) {
-                Some(2)
-            } else {
-                None
-            }
-        });
-
-        // Even when dropped on "updates", the CNMT decides: DLC goes to add-ons,
-        // a base goes to base, an update goes to updates.
-        self.add_paths(target.unwrap_or(3), dropped);
-    }
-
-    fn output_section(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style())
-            .fill(CARD)
-            .stroke(Stroke::new(1.0, LINE))
-            .corner_radius(12)
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("4   OUTPUT").size(13.0).strong().color(AMBER));
-                ui.add_space(2.0);
-
-                ui.horizontal(|ui| {
-                    let label = if self.auto_name {
-                        "Base folder"
-                    } else {
-                        "Output folder"
-                    };
-                    ui.label(RichText::new(label).size(12.0).color(MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.out)
-                            .hint_text(if self.auto_name {
-                                "the game folder is created inside this folder"
-                            } else {
-                                "where exefs/ and romfs/ will be written"
-                            })
-                            .desired_width((ui.available_width() - 105.0).max(140.0)),
+        let mut body = div().flex().flex_col().gap_1().mt(px(4.));
+        if files.is_empty() {
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(alpha(MUTED, 0.8))
+                    .child("drop files here, or use + Add"),
+            );
+        } else {
+            for (i, path) in files.iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_size(px(12.)).text_color(c(accent)).child(">"))
+                    .child(div().text_size(px(12.5)).text_color(c(TEXT)).child(name))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(c(MUTED))
+                            .child(human(file_size(path))),
                     );
-                    if ui.button("Browse").clicked() && !self.picker_open() {
-                        self.pick_folder(Pick::OutFolder, "Choose the output folder");
-                    }
-                });
+                if !single {
+                    row = row.child(div().flex_1()).child(
+                        div()
+                            .id(("remove", slot.index() * 1000 + i))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .text_size(px(11.))
+                            .text_color(c(MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(RED)))
+                            .child("x")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.remove(slot, i);
+                                cx.notify();
+                            })),
+                    );
+                }
+                body = body.child(row);
+            }
+            if single {
+                body = body.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(alpha(MUTED, 0.75))
+                        .child("one base only - adding another replaces it"),
+                );
+            }
+        }
 
-                ui.add_space(4.0);
-                ui.checkbox(
-                    &mut self.auto_name,
-                    RichText::new("Name the output folder after the game").size(12.5),
-                );
-                ui.label(
-                    RichText::new(if self.auto_name {
-                        "      e.g.  <base folder>/the-legend-of-zelda-breath-of-the-wild"
-                    } else {
-                        "      exefs/ and romfs/ are written directly in the folder above."
-                    })
-                    .size(11.0)
-                    .color(MUTED),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("exefs/ + romfs/ are always written - that is the merged game.")
-                        .size(11.5)
-                        .color(MUTED),
-                );
-                ui.add_space(2.0);
+        let count = if files.is_empty() {
+            None
+        } else {
+            Some(files.len().to_string())
+        };
 
-                ui.checkbox(
-                    &mut self.atmosphere,
-                    RichText::new(
-                        "Also write an Atmosphere / emulator mod  ->  contents/<TITLE ID>/exefs|romfs",
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(c(LINE))
+            .bg(c(CARD))
+            .px(px(14.))
+            .py(px(10.))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.queue_paths(slot, paths.0.to_vec());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c(accent))
+                            .child(title),
                     )
-                    .size(12.5),
-                );
-                ui.label(
-                    RichText::new(
-                        "      This is the layout Breath of the Wild mods expect on an SD card or in Ryujinx.",
+                    .child(div().text_size(px(11.)).text_color(c(MUTED)).child(hint))
+                    .child(div().flex_1())
+                    .children(
+                        count.map(|n| div().text_size(px(11.5)).text_color(c(MUTED)).child(n)),
                     )
-                    .size(11.0)
-                    .color(MUTED),
-                );
-                ui.checkbox(
-                    &mut self.separate_addons,
-                    RichText::new(
-                        "Write add-ons as separate aoc1, aoc2, ... folders",
-                    )
-                    .size(12.5),
-                );
-                ui.label(
-                    RichText::new(
-                        "      Use this when another tool expects  exefs/ romfs/ aoc1/ aoc2/  (Savage Wind layout).",
-                    )
-                    .size(11.0)
-                    .color(MUTED),
-                );
-                ui.checkbox(
-                    &mut self.zip,
-                    RichText::new("Also pack the merged tree into one .zip").size(12.5),
-                );
-                ui.label(
-                    RichText::new(
-                        "      <title>+v<version>+<add-on>+<add-on>.zip, e.g. the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1+sxs-tlz2.zip",
-                    )
-                    .size(11.0)
-                    .color(MUTED),
-                );
-            });
+                    .child(add),
+            )
+            .child(body)
     }
 
-    fn advanced_section(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(RichText::new("Advanced").size(12.5).color(MUTED))
-            .default_open(false)
-            .show(ui, |ui| {
-                egui::Frame::group(ui.style())
-                    .fill(CARD_DEEP)
-                    .stroke(Stroke::new(1.0, LINE))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("nstool").size(12.0).color(MUTED));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.nstool)
-                                    .hint_text("auto-detect: next to this app, bin/, PATH")
-                                    .desired_width((ui.available_width() - 150.0).max(120.0)),
-                            );
-                            if ui.button("...").clicked() && !self.picker_open() {
-                                self.pick_any_file(Pick::Nstool, "Select nstool executable");
-                            }
-                            let label = if self.downloading {
-                                "Downloading..."
-                            } else {
-                                "Download"
-                            };
-                            if ui
-                                .add_enabled(!self.downloading, egui::Button::new(label))
-                                .on_hover_text(format!(
-                                    "Download nstool {NSTOOL_VERSION} for this system"
-                                ))
-                                .clicked()
-                            {
-                                self.start_download();
-                            }
-                        });
-                        if !self.downloading && !self.dl_status.is_empty() {
-                            ui.label(
-                                RichText::new(&self.dl_status).size(11.0).color(MUTED),
-                            );
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("prod.keys").size(12.0).color(MUTED));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.keys)
-                                    .hint_text("auto-detect: switch/prod.keys, .switch/prod.keys")
-                                    .desired_width((ui.available_width() - 40.0).max(140.0)),
-                            );
-                            if ui.button("...").clicked() && !self.picker_open() {
-                                self.pick_any_file(Pick::Keys, "Select prod.keys");
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("temp folder").size(12.0).color(MUTED));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.work)
-                                    .hint_text("empty = the system temp folder")
-                                    .desired_width((ui.available_width() - 105.0).max(140.0)),
-                            );
-                            if ui.button("Browse").clicked() && !self.picker_open() {
-                                self.pick_folder(Pick::WorkFolder, "Choose the temporary work folder");
-                            }
-                        });
-                        ui.label(
-                            RichText::new(
-                                "      Unpacked NCAs are written here; use a fast disk with enough room (the game plus its update and DLC).",
-                            )
-                            .size(11.0)
-                            .color(MUTED),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut self.verify, "Verify every file against nstool");
-                            ui.checkbox(&mut self.force, "Overwrite output folder");
-                            ui.checkbox(&mut self.keep_temp, "Keep temp files");
-                        });
-                        ui.label(
-                            RichText::new(
-                                "Verification re-reads nstool's merged file list and refuses to call the job done if a single file is missing or extra.",
-                            )
-                            .size(11.0)
-                            .color(MUTED),
-                        );
-                    });
-            });
-    }
+    fn output_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let out_hint = if self.auto_name {
+            "the game folder is created inside this folder"
+        } else {
+            "where exefs/ and romfs/ will be written"
+        };
+        let out_label = if self.auto_name {
+            "Base folder"
+        } else {
+            "Output folder"
+        };
 
-    fn build_section(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let label = if self.running {
-                "WORKING..."
-            } else {
-                "BUILD MERGED TREE"
-            };
-            let enabled = self.can_build();
-            let color = if enabled {
-                CYAN
-            } else {
-                Color32::from_rgb(0x2A, 0x36, 0x48)
-            };
-            let text_color = if enabled {
-                Color32::from_rgb(0x03, 0x0B, 0x14)
-            } else {
-                MUTED
-            };
+        let browse = self
+            .btn(("browse", 0usize), "Browse", CYAN, CYAN, 0.10, 0.55)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.open_dialog(Pick::OutFolder);
+                cx.notify();
+            }));
 
-            let button = egui::Button::new(RichText::new(label).size(17.0).strong().color(text_color))
-                .fill(color)
-                .stroke(Stroke::NONE)
-                .corner_radius(10);
-
-            if ui.add_sized([260.0, 44.0], button).clicked() && !self.running {
-                if self.base.is_empty() {
-                    self.error = Some("Add the base game first.".to_string());
-                } else if self.out.trim().is_empty() {
-                    self.error = Some("Choose an output folder.".to_string());
+        card(
+            "4   OUTPUT",
+            AMBER,
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(label(out_label))
+                        .child(self.text_field(cx, FieldId::Out, out_hint))
+                        .child(browse),
+                )
+                .child(self.check(cx, Toggle::AutoName, "Name the output folder after the game", self.auto_name))
+                .child(note(if self.auto_name {
+                    "      e.g.  <base folder>/the-legend-of-zelda-breath-of-the-wild"
                 } else {
-                    self.start();
-                }
-            }
+                    "      exefs/ and romfs/ are written directly in the folder above."
+                }))
+                .child(note("exefs/ + romfs/ are always written - that is the merged game."))
+                .child(self.check(
+                    cx,
+                    Toggle::Atmosphere,
+                    "Also write an Atmosphere / emulator mod  ->  contents/<TITLE ID>/exefs|romfs",
+                    self.atmosphere,
+                ))
+                .child(note(
+                    "      This is the layout Breath of the Wild mods expect on an SD card or in Ryujinx.",
+                ))
+                .child(self.check(
+                    cx,
+                    Toggle::Separate,
+                    "Write add-ons as separate aoc1, aoc2, ... folders",
+                    self.separate_addons,
+                ))
+                .child(note(
+                    "      Use this when another tool expects  exefs/ romfs/ aoc1/ aoc2/  (Savage Wind layout).",
+                ))
+                .child(self.check(cx, Toggle::Zip, "Also pack the merged tree into one .zip", self.zip))
+                .child(note(
+                    "      <title>+v<version>+<add-on>+<add-on>.zip, e.g. the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1+sxs-tlz2.zip",
+                )),
+        )
+    }
 
-            if self.running {
-                if ui
-                    .add_sized(
-                        [110.0, 44.0],
-                        egui::Button::new(RichText::new("Cancel").size(13.0).color(RED))
-                            .fill(Color32::from_rgb(0x2A, 0x14, 0x18))
-                            .stroke(Stroke::new(1.0, RED.gamma_multiply(0.5)))
-                            .corner_radius(10),
-                    )
-                    .clicked()
-                {
-                    self.cancel.store(true, Ordering::Relaxed);
-                    self.stage = "Cancelling...".to_string();
-                }
+    fn advanced_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let toggle = self
+            .btn(
+                "advanced",
+                if self.advanced_open {
+                    "Advanced  v"
+                } else {
+                    "Advanced  >"
+                },
+                MUTED,
+                LINE,
+                0.0,
+                0.8,
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.advanced_open = !this.advanced_open;
+                cx.notify();
+            }));
+
+        let mut col = div().flex().flex_col().gap_2().child(toggle);
+        if self.advanced_open {
+            let nstool_browse = self
+                .btn(("nstool-browse", 0usize), "...", MUTED, LINE, 0.0, 0.8)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_dialog(Pick::Nstool);
+                    cx.notify();
+                }));
+            let download_label = if self.downloading {
+                "Downloading..."
             } else {
-                let n = self.base.len() + self.updates.len() + self.addons.len();
-                ui.label(
-                    RichText::new(format!(
-                        "{} input file{}",
-                        n,
-                        if n == 1 { "" } else { "s" }
-                    ))
-                    .size(12.0)
-                    .color(MUTED),
-                );
+                "Download"
+            };
+            let mut download_btn =
+                self.btn(("download", 0usize), download_label, CYAN, CYAN, 0.10, 0.55);
+            if !self.downloading {
+                download_btn = download_btn.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.start_download();
+                    cx.notify();
+                }));
             }
 
-            if self.running {
-                if let Some(started) = self.started {
-                    ui.label(
-                        RichText::new(format!("{:.0}s", started.elapsed().as_secs_f64()))
-                            .size(12.0)
-                            .color(MUTED),
-                    );
-                }
+            let keys_browse = self
+                .btn(("keys-browse", 0usize), "...", MUTED, LINE, 0.0, 0.8)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_dialog(Pick::Keys);
+                    cx.notify();
+                }));
+            let work_browse = self
+                .btn(("work-browse", 0usize), "Browse", MUTED, LINE, 0.0, 0.8)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_dialog(Pick::WorkFolder);
+                    cx.notify();
+                }));
+
+            let mut status = div();
+            if !self.downloading && !self.dl_status.is_empty() {
+                status = status.child(note(&self.dl_status));
             }
-        });
+            let status = status.child(note(&format!(
+                "Download fetches nstool {NSTOOL_VERSION} for this system."
+            )));
+
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(label("nstool"))
+                        .child(self.text_field(
+                            cx,
+                            FieldId::Nstool,
+                            "auto-detect: next to this app, bin/, PATH",
+                        ))
+                        .child(nstool_browse)
+                        .child(download_btn),
+                )
+                .child(status)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(label("prod.keys"))
+                        .child(self.text_field(
+                            cx,
+                            FieldId::Keys,
+                            "auto-detect: switch/prod.keys, .switch/prod.keys",
+                        ))
+                        .child(keys_browse),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(label("temp folder"))
+                        .child(self.text_field(cx, FieldId::Work, "empty = the system temp folder"))
+                        .child(work_browse),
+                )
+                .child(note(
+                    "      Unpacked NCAs are written here; use a fast disk with enough room (the game plus its update and DLC).",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_4()
+                        .child(self.check(cx, Toggle::Verify, "Verify every file against nstool", self.verify))
+                        .child(self.check(cx, Toggle::Force, "Overwrite output folder", self.force))
+                        .child(self.check(cx, Toggle::KeepTemp, "Keep temp files", self.keep_temp)),
+                )
+                .child(note(
+                    "Verification re-reads nstool's merged file list and refuses to call the job done if a single file is missing or extra.",
+                ));
+
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(c(LINE))
+                    .bg(c(CARD_DEEP))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .child(body),
+            );
+        }
+        col
+    }
+
+    fn build_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.can_build();
+        let label_text = if self.running {
+            "WORKING..."
+        } else {
+            "BUILD MERGED TREE"
+        };
+        let build_bg = if enabled { c(CYAN) } else { c(0x2A3648) };
+        let build_fg = if enabled { c(0x030B14) } else { c(MUTED) };
+
+        let mut build = div()
+            .id("build")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(260.))
+            .h(px(44.))
+            .rounded(px(10.))
+            .bg(build_bg)
+            .text_size(px(17.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(build_fg)
+            .child(label_text);
+        if !self.running {
+            build = build
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.running {
+                        return;
+                    }
+                    if this.base.is_empty() {
+                        this.error = Some("Add the base game first.".to_string());
+                    } else if this.out.trim().is_empty() {
+                        this.error = Some("Choose an output folder.".to_string());
+                    } else {
+                        this.start();
+                    }
+                    cx.notify();
+                }));
+        }
+
+        let mut row = div().flex().items_center().gap_3().child(build);
+        if self.running {
+            let cancel = div()
+                .id("cancel")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(110.))
+                .h(px(44.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(alpha(RED, 0.5))
+                .bg(c(0x2A1418))
+                .text_size(px(13.))
+                .text_color(c(RED))
+                .cursor_pointer()
+                .child("Cancel")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.cancel.store(true, Ordering::Relaxed);
+                    this.stage = "Cancelling...".to_string();
+                    cx.notify();
+                }));
+            row = row.child(cancel);
+            if let Some(started) = self.started {
+                row = row.child(note(&format!("{:.0}s", started.elapsed().as_secs_f64())));
+            }
+        } else {
+            let n = self.base.len() + self.updates.len() + self.addons.len();
+            row = row.child(note(&format!(
+                "{} input file{}",
+                n,
+                if n == 1 { "" } else { "s" }
+            )));
+        }
+        if self.pending_probes > 0 {
+            row = row.child(note(&format!(
+                "checking {} file(s)...",
+                self.pending_probes
+            )));
+        }
+
+        let mut col = div().flex().flex_col().gap_2().mt(px(4.)).child(row);
 
         if self.running || !self.stage.is_empty() {
-            ui.add_space(2.0);
             let frac = if self.total > 0 {
                 (self.done as f32 / self.total as f32).clamp(0.0, 1.0)
             } else {
@@ -895,144 +1164,320 @@ impl App {
             } else {
                 self.stage.clone()
             };
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .desired_width(ui.available_width())
-                    .fill(if self.running { CYAN } else { GREEN })
-                    .text(RichText::new(text).size(11.5)),
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_size(px(11.5)).text_color(c(TEXT)).child(text))
+                    .child(
+                        div().h(px(8.)).w_full().rounded(px(4.)).bg(c(LINE)).child(
+                            div()
+                                .h_full()
+                                .w(relative(frac))
+                                .rounded(px(4.))
+                                .bg(c(if self.running { CYAN } else { GREEN })),
+                        ),
+                    ),
             );
         }
 
         if let Some(error) = &self.error {
-            ui.add_space(4.0);
-            egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(0x2A, 0x12, 0x16))
-                .stroke(Stroke::new(1.0, RED.gamma_multiply(0.6)))
-                .corner_radius(10)
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.label(RichText::new("!").size(15.0).strong().color(RED));
-                        ui.label(
-                            RichText::new(error)
-                                .size(12.0)
-                                .color(Color32::from_rgb(0xFF, 0xD5, 0xD5)),
-                        );
-                    });
-                });
+            col = col.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(alpha(RED, 0.6))
+                    .bg(c(0x2A1216))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c(RED))
+                            .child("!"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c(0xFFD5D5))
+                            .child(error.clone()),
+                    ),
+            );
         }
 
         if let Some(report) = &self.result {
-            ui.add_space(4.0);
-            egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(0x0C, 0x24, 0x1E))
-                .stroke(Stroke::new(1.0, GREEN.gamma_multiply(0.55)))
-                .corner_radius(10)
-                .inner_margin(egui::Margin::symmetric(14, 12))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("MERGE COMPLETE")
-                                .size(15.0)
-                                .strong()
-                                .color(GREEN),
-                        );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.button(RichText::new("Open folder").size(12.0)).clicked() {
-                                    open_path(&report.out_dir);
-                                }
-                            },
-                        );
-                    });
-                    ui.label(
-                        RichText::new(format!(
-                            "{} files in exefs/  |  {} files in romfs/  |  {}  |  {:.1}s",
-                            report.exefs_files,
-                            report.romfs_files,
-                            human(report.bytes),
-                            report.seconds
-                        ))
-                        .size(12.0)
-                        .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(format!(
+            let open = self
+                .btn(("open", 0usize), "Open folder", TEXT, LINE, 0.0, 0.8)
+                .on_click({
+                    let out_dir = report.out_dir.clone();
+                    move |_: &ClickEvent, _, _| open_path(&out_dir)
+                });
+            let mut result = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(alpha(GREEN, 0.55))
+                .bg(c(0x0C241E))
+                .px(px(14.))
+                .py(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c(GREEN))
+                                .child("MERGE COMPLETE"),
+                        )
+                        .child(div().flex_1())
+                        .child(open),
+                )
+                .child(div().text_size(px(12.)).text_color(c(TEXT)).child(format!(
+                    "{} files in exefs/  |  {} files in romfs/  |  {}  |  {:.1}s",
+                    report.exefs_files,
+                    report.romfs_files,
+                    human(report.bytes),
+                    report.seconds
+                )))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(MUTED))
+                        .child(format!(
                             "title {}   |   v{}   |   base {}",
                             report.title_id, report.version, report.base_label
-                        ))
-                        .size(11.5)
-                        .color(MUTED),
-                    );
-                    for extra in &report.extras {
-                        ui.label(
-                            RichText::new(format!("also: {extra}"))
-                                .size(11.5)
-                                .color(MUTED),
-                        );
-                    }
-                });
+                        )),
+                );
+            for extra in &report.extras {
+                result = result.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(MUTED))
+                        .child(format!("also: {extra}")),
+                );
+            }
+            col = col.child(result);
         }
 
         if !self.log.is_empty() {
-            ui.add_space(6.0);
-            egui::Frame::group(ui.style())
-                .fill(CARD_DEEP)
-                .stroke(Stroke::new(1.0, LINE))
-                .corner_radius(10)
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(660.0)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &self.log {
-                                let color = if line.starts_with("    !") {
-                                    AMBER
-                                } else if line.starts_with("==>") {
-                                    CYAN
-                                } else {
-                                    MUTED
-                                };
-                                ui.label(
-                                    RichText::new(if line.is_empty() { " " } else { line })
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(color),
-                                );
-                            }
-                        });
-                });
+            let mut lines = div().flex().flex_col();
+            for line in &self.log {
+                let color = if line.starts_with("    !") {
+                    AMBER
+                } else if line.starts_with("==>") {
+                    CYAN
+                } else {
+                    MUTED
+                };
+                lines = lines.child(
+                    div()
+                        .font_family("monospace")
+                        .text_size(px(11.))
+                        .text_color(c(color))
+                        .child(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.clone()
+                        }),
+                );
+            }
+            col = col.child(
+                div()
+                    .id("log")
+                    .mt(px(6.))
+                    .h(px(660.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(c(LINE))
+                    .bg(c(CARD_DEEP))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.log_scroll)
+                    .child(lines),
+            );
         }
+        col
     }
 
-    fn footer(&self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(
-                    "Drop .xci / .nsp files anywhere: onto a section to place them, otherwise base first then updates.",
-                )
-                .size(11.0)
-                .color(MUTED),
-            );
-            ui.label(RichText::new("|").size(11.0).color(MUTED));
-            ui.label(
-                RichText::new(
-                    "Uses nstool for BKTR/update reconstruction. Your dumps and keys never leave this machine.",
-                )
-                .size(11.0)
-                .color(MUTED),
-            );
-        });
+    fn footer(&self) -> impl IntoElement {
+        div()
+            .mt(px(6.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(c(LINE))
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(note(
+                "Drop .xci / .nsp files anywhere: onto a section to place them, otherwise base first then updates.",
+            ))
+            .child(note("|"))
+            .child(note(
+                "Uses nstool for BKTR/update reconstruction. Your dumps and keys never leave this machine.",
+            ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Small widgets
+    // -----------------------------------------------------------------------
+
+    fn btn(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        text: &str,
+        fg: u32,
+        accent: u32,
+        fill: f32,
+        border: f32,
+    ) -> Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(alpha(accent, border))
+            .bg(alpha(accent, fill))
+            .text_size(px(12.5))
+            .text_color(c(fg))
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.85))
+            .child(text.to_string())
+    }
+
+    fn text_field(&self, cx: &mut Context<Self>, id: FieldId, hint: &str) -> impl IntoElement {
+        let index = id as usize;
+        let value = self.field(id);
+        let shown = if value.is_empty() {
+            div().text_color(alpha(MUTED, 0.7)).child(hint.to_string())
+        } else {
+            div().text_color(c(TEXT)).child(value.clone())
+        };
+        div()
+            .id(("field", index))
+            .track_focus(&self.fields[index])
+            .flex_1()
+            .min_w(px(120.))
+            .h(px(30.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(c(LINE))
+            .bg(c(CARD_DEEP))
+            .text_size(px(12.5))
+            .overflow_hidden()
+            .focus(|s| s.border_color(c(CYAN)))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                this.on_key(id, ev, cx);
+            }))
+            .child(shown)
+    }
+
+    fn check(&self, cx: &mut Context<Self>, t: Toggle, text: &str, on: bool) -> impl IntoElement {
+        let key = t as usize;
+        div()
+            .id(("toggle", key))
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.toggle(t);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if on { c(CYAN) } else { c(LINE) })
+                    .bg(if on { alpha(CYAN, 0.2) } else { c(CARD_DEEP) })
+                    .text_size(px(12.))
+                    .text_color(c(CYAN))
+                    .child(if on { "✓" } else { "" }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(c(TEXT))
+                    .child(text.to_string()),
+            )
     }
 }
 
-fn open_path(path: &std::path::Path) {
+impl Render for App {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = div()
+            .id("body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .px(px(20.))
+            .pb(px(8.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.inputs(cx))
+            .child(self.output_section(cx))
+            .child(self.advanced_section(cx))
+            .child(self.build_section(cx));
+        body = body.child(self.footer());
+
+        // Cards claim drops that land on them, so this only sees the rest.
+        div()
+            .id("root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(c(BG))
+            .text_color(c(TEXT))
+            .text_size(px(13.5))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.queue_paths(Slot::Any, paths.0.to_vec());
+                cx.notify();
+            }))
+            .child(self.header())
+            .child(body)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content-type check (runs on a worker thread)
+// ---------------------------------------------------------------------------
+
+/// The metadata-driven kind of a dump: "Application", "Patch", "AddOnContent",
+/// or "" when it cannot be determined. XCI is always the base game.
+fn classify(tools: Option<(PathBuf, PathBuf)>, work: PathBuf, path: &Path, is_xci: bool) -> String {
+    if is_xci {
+        return "Application".to_string();
+    }
+    let Some((nt_exe, keys)) = tools else {
+        return String::new();
+    };
+    let nt = Nstool::new(nt_exe, keys);
+    Probe::new(&nt, work)
+        .classify(path)
+        .ok()
+        .map(|cnmt| cnmt.kind)
+        .unwrap_or_default()
+}
+
+fn open_path(path: &Path) {
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("explorer").arg(path).spawn();
     #[cfg(target_os = "macos")]
@@ -1042,170 +1487,84 @@ fn open_path(path: &std::path::Path) {
 }
 
 // ---------------------------------------------------------------------------
-// Input card
+// Free-standing building blocks
 // ---------------------------------------------------------------------------
 
-fn input_card(
-    ui: &mut egui::Ui,
-    title: &str,
-    hint: &str,
-    accent: Color32,
-    files: &mut Vec<PathBuf>,
-    single: bool,
-) -> CardOut {
-    let mut add = false;
-    let mut remove: Option<usize> = None;
+fn pill(text: &str, color: u32) -> impl IntoElement {
+    div()
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(9.))
+        .bg(alpha(color, 0.12))
+        .text_size(px(11.))
+        .text_color(c(color))
+        .child(text.to_string())
+}
 
-    let response = egui::Frame::group(ui.style())
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(12)
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(12.5).strong().color(accent));
-                ui.label(RichText::new(hint).size(11.0).color(MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = egui::Button::new(RichText::new("+ Add").size(12.0).color(accent))
-                        .fill(accent.gamma_multiply(0.10))
-                        .stroke(Stroke::new(1.0, accent.gamma_multiply(0.55)))
-                        .corner_radius(8);
-                    if ui.add(button).clicked() {
-                        add = true;
-                    }
-                    if !files.is_empty() {
-                        ui.label(
-                            RichText::new(format!("{}", files.len()))
-                                .size(11.5)
-                                .color(MUTED),
-                        );
-                    }
-                });
-            });
+fn label(text: &str) -> impl IntoElement {
+    div()
+        .text_size(px(12.))
+        .text_color(c(MUTED))
+        .child(text.to_string())
+}
 
-            if files.is_empty() {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("drop files here, or use + Add")
-                        .size(11.0)
-                        .color(MUTED.gamma_multiply(0.8)),
-                );
-            } else {
-                ui.add_space(2.0);
-                for (i, path) in files.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(">").size(12.0).color(accent));
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        ui.label(RichText::new(name).size(12.5).color(TEXT));
-                        ui.label(
-                            RichText::new(human(file_size(path)))
-                                .size(11.0)
-                                .color(MUTED),
-                        );
-                        if !single {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("x").size(11.0).color(MUTED),
-                                            )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE),
-                                        )
-                                        .clicked()
-                                    {
-                                        remove = Some(i);
-                                    }
-                                },
-                            );
-                        }
-                    });
-                }
-                if single {
-                    ui.label(
-                        RichText::new("one base only - adding another replaces it")
-                            .size(10.5)
-                            .color(MUTED.gamma_multiply(0.75)),
-                    );
-                }
-            }
-        });
+fn note(text: &str) -> impl IntoElement {
+    div()
+        .text_size(px(11.))
+        .text_color(c(MUTED))
+        .child(text.to_string())
+}
 
-    if let Some(i) = remove {
-        files.remove(i);
-    }
-
-    CardOut {
-        rect: response.response.rect,
-        add,
-    }
+fn card(title: &'static str, accent: u32, content: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(c(LINE))
+        .bg(c(CARD))
+        .px(px(14.))
+        .py(px(12.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(c(accent))
+                .child(title),
+        )
+        .child(content)
 }
 
 // ---------------------------------------------------------------------------
-// eframe glue
+// Entry point
 // ---------------------------------------------------------------------------
-
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll();
-        self.poll_pick();
-        self.poll_download();
-        self.persist_settings();
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            // The header stays put; only the settings/log below it scroll.
-            ui.add_space(6.0);
-            self.header(ui);
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.inputs(ui);
-                    ui.add_space(6.0);
-                    self.output_section(ui);
-                    ui.add_space(4.0);
-                    self.advanced_section(ui);
-                    ui.add_space(6.0);
-                    self.build_section(ui);
-                    self.footer(ui);
-                    ui.add_space(8.0);
-                });
-        });
-
-        self.handle_drops(ui);
-
-        if self.running {
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(90));
-        }
-        if self.downloading || self.picker_open() {
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(120));
-        }
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.039, 0.055, 0.090, 1.0]
-    }
-}
 
 pub fn run(initial: Vec<PathBuf>) {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1060.0, 880.0])
-            .with_min_inner_size([720.0, 520.0])
-            .with_title("NX Fusion - base + update + DLC merger"),
-        ..Default::default()
-    };
-    let _ = eframe::run_native(
-        "NX Fusion",
-        options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, initial)))),
-    );
+    gpui_ce_platform::application().run(move |cx: &mut gpui::App| {
+        let bounds = Bounds::centered(None, size(px(1060.), px(880.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(720.), px(520.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("NX Fusion - base + update + DLC merger".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, move |_window, cx| {
+            cx.new(|cx| App::new(cx, initial))
+        });
+        if let Err(error) = opened {
+            eprintln!("failed to open window: {error}");
+            cx.quit();
+        }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
 }
