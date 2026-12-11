@@ -1,6 +1,6 @@
 [package]
 name = "nx-fusion"
-version = "1.0.2"
+version = "1.2.0"
 edition = "2021"
 description = "Merge a Switch base game, updates and add-on content into one exefs/romfs tree"
 
