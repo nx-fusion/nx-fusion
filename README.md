@@ -14,7 +14,8 @@ Optionally it also writes the **Atmosphere / emulator layout**
 `contents/<TITLE ID>/exefs|romfs` (the layout Breath of the Wild mods expect)
 and/or a single `.zip` of the merged tree.
 
-The app is a native desktop GUI (Rust + egui/eframe) with a matching
+The app is a native desktop GUI (Rust + GPUI CE, the GPU-accelerated UI
+framework from Zed) with a matching
 command-line mode in the same binary. It runs on Windows, Linux and macOS.
 All decryption, CNMT inspection and the Patch RomFS (BKTR) reconstruction is
 delegated to **nstool 1.9.2**, which can be bundled next to the app or
@@ -194,8 +195,8 @@ Exit code `0` means the tree was produced **and verified**.
 
 ## Building from source
 
-Requirements: Rust stable (1.80+; tested with 1.100), and on Windows the MSVC
-build tools.
+Requirements: Rust stable 1.95+ (the minimum for GPUI CE; tested with 1.98), and
+on Windows the MSVC build tools.
 
 ```bat
 cd nx-fusion
@@ -205,8 +206,9 @@ cargo build --release
 The binary lands in `target\release\nx-fusion.exe`. Copy `nstool.exe` next to
 it (or into a `bin\` folder) and put `prod.keys` in `switch\prod.keys`.
 
-Linux/macOS additionally need the usual egui windowing packages (X11 or
-Wayland + GL). `cargo build --release` produces `target/release/nx-fusion`.
+The GUI is drawn on the GPU, so Linux needs a window system (Wayland or X11)
+and a working Vulkan or OpenGL driver; macOS and Windows need nothing extra.
+`cargo build --release` produces `target/release/nx-fusion`.
 
 To run from source without building a release:
 
@@ -247,7 +249,7 @@ nx-fusion/
   src/
     main.rs       entry point, console handling, --gui / --cli dispatch
     cli.rs        argument parsing and terminal UI
-    gui.rs        egui interface (cards, drag & drop, progress, log)
+    gui.rs        GPUI interface (cards, drag & drop, progress, log)
     pipeline.rs   unpack -> classify -> reconstruct -> overlay -> verify -> package
     probe.rs      fast CNMT probe (classify a dropped file, read the game title)
     settings.rs   remembered paths/toggles (settings.json)

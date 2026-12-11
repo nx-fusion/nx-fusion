@@ -10,6 +10,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// nstool writes the CNMT into a numbered subfolder (`0/AddOnContent_....cnmt`),
+/// so look at every level of the extraction folder.
+fn cnmt_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                pending.push(p);
+            } else if p
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("cnmt"))
+                .unwrap_or(false)
+            {
+                found.push(p);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 pub struct Probe<'a> {
     pub nt: &'a Nstool,
     pub work: PathBuf,
@@ -72,7 +98,11 @@ impl<'a> Probe<'a> {
         let p = path.to_string_lossy().into_owned();
         let out = self.nt.run(&["-t", "pfs", "--fstree", &p])?;
         if !out.ok() {
-            return Err(format!("nstool could not list {}: {}", path.display(), out.tail(6)));
+            return Err(format!(
+                "nstool could not list {}: {}",
+                path.display(),
+                out.tail(6)
+            ));
         }
 
         let mut entries = Vec::new();
@@ -103,9 +133,7 @@ impl<'a> Probe<'a> {
         let out_path = dir.to_string_lossy().into_owned();
         let nsp_s = nsp.to_string_lossy().into_owned();
         let virtual_path = format!("/{name}");
-        let out = self
-            .nt
-            .run(&["-x", &virtual_path, &out_path, &nsp_s])?;
+        let out = self.nt.run(&["-x", &virtual_path, &out_path, &nsp_s])?;
         if !out.ok() {
             let _ = fs::remove_dir_all(&dir);
             return Ok(None);
@@ -139,25 +167,14 @@ impl<'a> Probe<'a> {
         }
 
         let mut result = None;
-        for entry in fs::read_dir(&dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let p = entry.path();
-            if p.extension()
-                .map(|e| e.eq_ignore_ascii_case("cnmt"))
-                .unwrap_or(false)
-            {
-                let p_s = p.to_string_lossy().into_owned();
-                let parsed = self.nt.run(&["-t", "cnmt", &p_s])?;
-                if parsed.ok() {
-                    let cnmt = parse_cnmt(&parsed.text);
-                    if !cnmt.title_id.is_empty() {
-                        result = Some(cnmt);
-                        break;
-                    }
+        for p in cnmt_files(&dir) {
+            let p_s = p.to_string_lossy().into_owned();
+            let parsed = self.nt.run(&["-t", "cnmt", &p_s])?;
+            if parsed.ok() {
+                let cnmt = parse_cnmt(&parsed.text);
+                if !cnmt.title_id.is_empty() {
+                    result = Some(cnmt);
+                    break;
                 }
             }
         }
@@ -188,11 +205,15 @@ impl<'a> Probe<'a> {
             return None;
         }
 
-        let nacp = fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("control.nacp"))
-                .unwrap_or(false)
-        });
+        let nacp = fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("control.nacp"))
+                    .unwrap_or(false)
+            });
         let Some(nacp) = nacp else {
             let _ = fs::remove_dir_all(&dir);
             return None;
