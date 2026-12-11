@@ -1,9 +1,14 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "console")]
+// Windows: GUI subsystem, so double-clicking the exe never flashes a console.
+// CLI mode attaches to the parent console instead (see `attach_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
+mod download;
 mod gui;
 mod nstool;
 mod pipeline;
+mod probe;
+mod settings;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -13,6 +18,8 @@ fn main() {
     let cli_mode = force_cli || (!args.is_empty() && !force_gui);
 
     if cli_mode {
+        #[cfg(windows)]
+        attach_console();
         std::process::exit(cli::main_cli(args));
     }
 
@@ -24,28 +31,22 @@ fn main() {
         .filter(|p| p.is_file())
         .collect();
 
-    #[cfg(windows)]
-    hide_console();
-
     gui::run(initial);
 }
 
+/// A GUI-subsystem process does not own a console, but when it is started from
+/// cmd/PowerShell/Windows Terminal the parent console exists. Attaching to it
+/// makes `println!` / `eprintln!` work for `--cli` without ever showing a
+/// window when the GUI is launched normally.
 #[cfg(windows)]
-fn hide_console() {
+fn attach_console() {
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetConsoleWindow() -> *mut core::ffi::c_void;
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd: i32) -> i32;
+        fn AttachConsole(process_id: u32) -> i32;
     }
 
     unsafe {
-        let handle = GetConsoleWindow();
-        if !handle.is_null() {
-            // SW_HIDE
-            ShowWindow(handle, 0);
-        }
+        // ATTACH_PARENT_PROCESS
+        let _ = AttachConsole(0xFFFF_FFFF);
     }
 }

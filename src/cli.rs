@@ -9,14 +9,17 @@ const HELP: &str = r#"NX Fusion - merge a Switch base game, updates and add-ons 
 
 USAGE
   nx-fusion --cli -b <base.xci|base.nsp> [-u <update.nsp>]... [-a <addon.nsp>]... -o <folder>
-              [--atmosphere] [--zip] [--no-verify] [--keep-temp] [--force]
-              [--nstool <path>] [--keys <path>]
+              [--auto-name] [--work <dir>] [--atmosphere] [--zip] [--no-verify]
+              [--keep-temp] [--force] [--nstool <path>] [--keys <path>]
 
 OUTPUT
   <folder>/exefs/          always
   <folder>/romfs/          always
   <folder>/contents/<TITLEID>/exefs|romfs/   with --atmosphere (Atmosphere / BotW mod layout)
-  <folder>/merged_<TITLEID>_v<version>.zip   with --zip
+  <folder>/<title>+v<version>+<add-on>.zip   with --zip
+
+  With --auto-name, -o is the parent folder and the final folder is named
+  after the game, e.g. .../the-legend-of-zelda-breath-of-the-wild/.
 
 NOTES
   Inputs are classified from their own metadata, so order does not matter:
@@ -57,6 +60,8 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "-u" | "--update" => cfg.updates.push(PathBuf::from(next(arg)?)),
             "-a" | "--addon" | "--dlc" => cfg.addons.push(PathBuf::from(next(arg)?)),
             "-o" | "--out" => cfg.out = PathBuf::from(next(arg)?),
+            "--auto-name" => cfg.auto_name = true,
+            "--work" | "--temp" => cfg.work = Some(PathBuf::from(next(arg)?)),
             "--nstool" => cfg.nstool = Some(PathBuf::from(next(arg)?)),
             "--keys" => cfg.keys = Some(PathBuf::from(next(arg)?)),
             "--atmosphere" | "--sd" | "--contents" => cfg.atmosphere = true,
@@ -85,6 +90,11 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
 }
 
 pub fn main_cli(argv: Vec<String>) -> i32 {
+    if argv.iter().any(|a| a == "--version" || a == "-V") {
+        println!("nx-fusion {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+
     let parsed = match parse(&argv) {
         Ok(Some(a)) => a,
         Ok(None) => {
@@ -97,7 +107,7 @@ pub fn main_cli(argv: Vec<String>) -> i32 {
         }
     };
 
-    println!("NX Fusion 1.0 - merging dump");
+    println!("NX Fusion {} - merging dump", env!("CARGO_PKG_VERSION"));
     let sink = |event: Event| match event {
         Event::Stage(s) => println!("\n==> {s}"),
         Event::Log(l) => println!("{l}"),
@@ -115,6 +125,9 @@ pub fn main_cli(argv: Vec<String>) -> i32 {
         Ok(report) => {
             println!("\n");
             println!("DONE  {}", report.out_dir.display());
+            if !report.title_name.is_empty() {
+                println!("  name     : {}", report.title_name);
+            }
             println!("  title    : {}", report.title_id);
             println!("  version  : {}", report.version);
             println!("  base     : {}", report.base_label);

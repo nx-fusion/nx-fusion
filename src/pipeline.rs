@@ -1,6 +1,8 @@
 //! The merge engine: unpack -> classify -> reconstruct -> overlay DLC -> verify -> package.
 
 use crate::nstool::{parse_cnmt, parse_fstree, parse_nca_info, Cnmt, Nstool, NcaInfo};
+use crate::probe::{slug, Probe};
+use crate::settings;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
@@ -18,7 +20,12 @@ pub struct Config {
     pub base: Vec<PathBuf>,
     pub updates: Vec<PathBuf>,
     pub addons: Vec<PathBuf>,
+    /// Output folder, or the folder that will contain the auto-named output.
     pub out: PathBuf,
+    /// When true, `out` is the parent and the final folder is named after the game.
+    pub auto_name: bool,
+    /// Temporary work folder. `None` = the OS temp folder.
+    pub work: Option<PathBuf>,
     pub nstool: Option<PathBuf>,
     pub keys: Option<PathBuf>,
     /// Also write `contents/<TITLEID>/exefs|romfs` (Atmosphere / emulator mods, BotW style).
@@ -35,6 +42,7 @@ pub struct Config {
 pub struct Report {
     pub out_dir: PathBuf,
     pub title_id: String,
+    pub title_name: String,
     pub version: u64,
     pub exefs_files: u64,
     pub romfs_files: u64,
@@ -96,7 +104,7 @@ fn dir_bytes(dir: &Path) -> u64 {
 
 /// True when a folder contains only artifacts this app writes, so replacing it
 /// cannot destroy unrelated user data.
-fn only_previous_output(dir: &Path) -> bool {
+fn only_previous_output(dir: &Path, zip_prefix: &str) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
     };
@@ -106,12 +114,52 @@ fn only_previous_output(dir: &Path) -> bool {
             || name == "romfs"
             || name == "contents"
             || name == ".nxfusion-work"
-            || (name.starts_with("merged_") && name.ends_with(".zip"));
+            || (name.starts_with("merged_") && name.ends_with(".zip"))
+            || (name.starts_with(zip_prefix) && name.ends_with(".zip"));
         if !known {
             return false;
         }
     }
     true
+}
+
+fn prepare_output(out: &Path, zip_prefix: &str, force: bool, sink: Sink) -> Result<(), String> {
+    if out.exists() {
+        let empty = fs::read_dir(out)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            if force {
+                log(sink, format!("==> Cleaning {}", out.display()));
+                fs::remove_dir_all(out)
+                    .map_err(|e| format!("cannot clean {}: {e}", out.display()))?;
+            } else if only_previous_output(out, zip_prefix) {
+                log(
+                    sink,
+                    format!("==> Replacing previous merged output in {}", out.display()),
+                );
+                for entry in fs::read_dir(out)
+                    .map_err(|e| format!("cannot read {}: {e}", out.display()))?
+                    .flatten()
+                {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        fs::remove_dir_all(&path)
+                            .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+                    } else {
+                        fs::remove_file(&path)
+                            .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+                    }
+                }
+            } else {
+                return Err(format!(
+                    "output folder is not empty:\n{}\nChoose an empty folder, or tick 'Overwrite output folder' in Advanced.",
+                    out.display()
+                ));
+            }
+        }
+    }
+    fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))
 }
 
 fn human(bytes: u64) -> String {
@@ -217,7 +265,20 @@ fn find_keys(cfg: &Config) -> Result<PathBuf, String> {
         .to_string())
 }
 
-fn is_xci(path: &Path) -> bool {
+/// Shared tool discovery for the UI and the CLI.
+pub fn resolve_tools(
+    nstool: Option<PathBuf>,
+    keys: Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let cfg = Config {
+        nstool,
+        keys,
+        ..Default::default()
+    };
+    Ok((find_nstool(&cfg)?, find_keys(&cfg)?))
+}
+
+pub fn is_xci(path: &Path) -> bool {
     if path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("xci"))
@@ -635,54 +696,25 @@ pub fn run(cfg: &Config, sink: Sink) -> Result<Report, String> {
 
     let nt = Nstool::new(nt_exe, keys);
 
-    // ---- output folder ----------------------------------------------------
-    let out = cfg.out.clone();
-    if out.exists() {
-        let empty = fs::read_dir(&out)
-            .map(|mut rd| rd.next().is_none())
-            .unwrap_or(false);
-        if !empty {
-            if cfg.force {
-                log(sink, format!("==> Cleaning {}", out.display()));
-                fs::remove_dir_all(&out)
-                    .map_err(|e| format!("cannot clean {}: {e}", out.display()))?;
-            } else if only_previous_output(&out) {
-                // Safe to replace: the folder holds nothing but what we wrote before.
-                log(
-                    sink,
-                    format!("==> Replacing previous merged output in {}", out.display()),
-                );
-                for entry in fs::read_dir(&out)
-                    .map_err(|e| format!("cannot read {}: {e}", out.display()))?
-                    .flatten()
-                {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        fs::remove_dir_all(&path)
-                            .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-                    } else {
-                        fs::remove_file(&path)
-                            .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-                    }
-                }
-            } else {
-                return Err(format!(
-                    "output folder is not empty:\n{}\nChoose an empty folder, or tick 'Overwrite output folder' in Advanced.",
-                    out.display()
-                ));
-            }
-        }
-    }
-    fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
-
-    let exefs_out = out.join("exefs");
-    let romfs_out = out.join("romfs");
-    fs::create_dir_all(&exefs_out).ok();
-    fs::create_dir_all(&romfs_out).ok();
-
-    let work = out.join(".nxfusion-work");
+    // ---- temporary work folder --------------------------------------------
+    let work_root = cfg
+        .work
+        .clone()
+        .unwrap_or_else(settings::default_work_dir);
+    fs::create_dir_all(&work_root).map_err(|e| {
+        format!(
+            "cannot create temp folder {}: {e}",
+            work_root.display()
+        )
+    })?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let work = work_root.join(format!("nx-fusion-{}-{stamp}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| format!("cannot create temp folder: {e}"))?;
+    log(sink, format!("temp   : {}", work.display()));
 
     let engine = Engine {
         cfg,
@@ -692,7 +724,7 @@ pub fn run(cfg: &Config, sink: Sink) -> Result<Report, String> {
         counter: AtomicU64::new(0),
     };
 
-    let result = run_inner(&engine, &inputs, &out, &exefs_out, &romfs_out, started);
+    let result = run_inner(&engine, &inputs, started);
 
     if cfg.keep_temp {
         log(sink, format!("temp kept: {}", work.display()));
@@ -703,14 +735,7 @@ pub fn run(cfg: &Config, sink: Sink) -> Result<Report, String> {
     result
 }
 
-fn run_inner(
-    engine: &Engine,
-    inputs: &[PathBuf],
-    out: &Path,
-    exefs_out: &Path,
-    romfs_out: &Path,
-    started: Instant,
-) -> Result<Report, String> {
+fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Report, String> {
     let sink = engine.sink;
     let cfg = engine.cfg;
 
@@ -839,6 +864,39 @@ fn run_inner(
             format!("    add-on : {} ({} v{})", d.label, d.primary.title_id, d.version()),
         );
     }
+
+    // ---- output folder (named after the game) ------------------------------
+    let probe = Probe::new(&engine.nt, &engine.work);
+    let title_name = probe
+        .title_name(&base.dir, &base.primary)
+        .unwrap_or_default();
+    let mut folder_name = slug(&title_name);
+    if folder_name.is_empty() {
+        folder_name = base_title.to_lowercase();
+    }
+    if !title_name.is_empty() {
+        log(sink, format!("    title  : {title_name}"));
+    }
+
+    let out = if cfg.auto_name {
+        let parent = cfg.out.clone();
+        fs::create_dir_all(&parent).map_err(|e| {
+            format!(
+                "cannot create output base folder {}: {e}",
+                parent.display()
+            )
+        })?;
+        parent.join(&folder_name)
+    } else {
+        cfg.out.clone()
+    };
+    prepare_output(&out, &folder_name, cfg.force, sink)?;
+
+    let exefs_out = out.join("exefs");
+    let romfs_out = out.join("romfs");
+    fs::create_dir_all(&exefs_out).ok();
+    fs::create_dir_all(&romfs_out).ok();
+    log(sink, format!("    output : {}", out.display()));
 
     // ---- update Program NCA + ticket --------------------------------------
     let mut update_program: Option<PathBuf> = None;
@@ -989,7 +1047,7 @@ fn run_inner(
             for path in &tree {
                 if let Some((is_exefs, rel)) = tree_target(path) {
                     if !is_exefs {
-                        expected_romfs.insert(rel.clone());
+                        expected_romfs.insert(rel.to_lowercase());
                         added.insert(rel);
                     }
                 }
@@ -1035,14 +1093,14 @@ fn run_inner(
     if cfg.verify {
         stage(sink, "Verifying");
         let mut actual_exefs: HashSet<String> = HashSet::new();
-        for f in files_in(exefs_out) {
-            if let Ok(rel) = f.strip_prefix(exefs_out) {
+        for f in files_in(&exefs_out) {
+            if let Ok(rel) = f.strip_prefix(&exefs_out) {
                 actual_exefs.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase());
             }
         }
         let mut actual_romfs: HashSet<String> = HashSet::new();
-        for f in files_in(romfs_out) {
-            if let Ok(rel) = f.strip_prefix(romfs_out) {
+        for f in files_in(&romfs_out) {
+            if let Ok(rel) = f.strip_prefix(&romfs_out) {
                 actual_romfs.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase());
             }
         }
@@ -1089,7 +1147,7 @@ fn run_inner(
         let tid = base_title.to_uppercase();
         let root = out.join("contents").join(&tid);
         let mut copied = 0u64;
-        for (src, name) in [(exefs_out, "exefs"), (romfs_out, "romfs")] {
+        for (src, name) in [(&exefs_out, "exefs"), (&romfs_out, "romfs")] {
             for file in files_in(src) {
                 let rel = file.strip_prefix(src).map_err(|e| e.to_string())?;
                 let dst = root.join(name).join(rel);
@@ -1102,22 +1160,40 @@ fn run_inner(
 
     if cfg.zip {
         stage(sink, "Writing ZIP archive");
-        let name = format!("merged_{tid}_v{version}.zip", tid = base_title.to_uppercase());
+        // <title>+v<version>+<addon>+<addon>.zip, e.g.
+        // the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1+sxs-tlz2.zip
+        let mut tokens = vec![folder_name.clone(), format!("v{version}")];
+        for addon in &chosen_addons {
+            let stem = Path::new(&addon.label)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| addon.label.clone());
+            let token = slug(&stem);
+            if !token.is_empty() && !tokens.iter().any(|t| t == &token) {
+                tokens.push(token);
+            }
+        }
+        let mut name = format!("{}.zip", tokens.join("+"));
+        if name.len() > 180 {
+            name.truncate(176);
+            name.push_str(".zip");
+        }
         let zip_path = out.join(&name);
-        let counted = zip_tree(&zip_path, exefs_out, romfs_out, engine.sink)?;
+        let counted = zip_tree(&zip_path, &exefs_out, &romfs_out, engine.sink)?;
         let bytes = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
         log(sink, format!("    {name}: {counted} files, {}", human(bytes)));
         extras.push(format!("{name} ({})", human(bytes)));
     }
 
     // ---- report -----------------------------------------------------------
-    let exefs_files = files_in(exefs_out).len() as u64;
-    let romfs_files = files_in(romfs_out).len() as u64;
-    let bytes = dir_bytes(romfs_out) + dir_bytes(exefs_out);
+    let exefs_files = files_in(&exefs_out).len() as u64;
+    let romfs_files = files_in(&romfs_out).len() as u64;
+    let bytes = dir_bytes(&romfs_out) + dir_bytes(&exefs_out);
 
     Ok(Report {
         out_dir: out.to_path_buf(),
         title_id: base_title,
+        title_name,
         version,
         exefs_files,
         romfs_files,

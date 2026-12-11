@@ -17,7 +17,8 @@ and/or a single `.zip` of the merged tree.
 The app is a native desktop GUI (Rust + egui/eframe) with a matching
 command-line mode in the same binary. It runs on Windows, Linux and macOS.
 All decryption, CNMT inspection and the Patch RomFS (BKTR) reconstruction is
-delegated to **nstool 1.9.2**, which is bundled next to the app.
+delegated to **nstool 1.9.2**, which can be bundled next to the app or
+downloaded with one click.
 
 Everything happens locally. Dumps and keys never leave the machine.
 
@@ -35,8 +36,12 @@ Everything happens locally. Dumps and keys never leave the machine.
    - **1 BASE GAME** - the clean base dump (`.xci` preferred)
    - **2 UPDATES** - every update `.nsp` you have (newest wins)
    - **3 ADD-ON CONTENT** - every DLC `.nsp` you have (add as many as needed)
-5. Pick an **output folder**.
+5. Pick an **output folder** (the merged game gets its own folder inside it).
 6. Press **BUILD MERGED TREE**.
+
+The merged folder is named after the game automatically; uncheck
+**Name the output folder after the game** if you would rather use the selected
+folder directly.
 
 You can also drag and drop `.xci` / `.nsp` files onto the window: drop on a
 card to put the file in that section, or anywhere else to auto-place it (an
@@ -61,21 +66,41 @@ not have to type a version number anywhere.
 | Output | What it is | Use it for |
 | --- | --- | --- |
 | `exefs/` + `romfs/` | The fully merged game: base files with the update's patched files applied on top, plus DLC overlays | LayeredFS folders, extracting assets, comparing, repacking |
-| `contents/<TITLE ID>/exefs|romfs/` (optional) | Same tree in Atmosphere's per-title mod layout | SD card `/atmosphere/contents/<TITLE ID>/`, Ryujinx mods, "the layout BotW mods need" |
-| `merged_<TITLE ID>_v<version>.zip` (optional) | One archive of `exefs/` + `romfs/` | Moving the result around, archiving |
+| `contents/<TITLE ID>/exefs\|romfs/` (optional) | Same tree in Atmosphere's per-title mod layout | SD card `/atmosphere/contents/<TITLE ID>/`, Ryujinx mods, "the layout BotW mods need" |
+| `<title>+v<version>+<add-on>.zip` (optional) | One archive of `exefs/` + `romfs/` | Moving the result around, archiving |
 
 `exefs/` and `romfs/` are always written; the other two are opt-in checkboxes.
 
+The merged folder and the ZIP are **named after the game**, read from the
+base's Control metadata. Spaces become dashes, so *The Legend of Zelda: Breath
+of the Wild* becomes `the-legend-of-zelda-breath-of-the-wild`. The ZIP adds
+`+v<version>` and one `+<add-on>` token per merged DLC, e.g.
+`the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1+sxs-tlz2.zip`. Tick
+**Name the output folder after the game** under Output to turn this off and
+write directly into the chosen folder.
+
 If the output folder already contains a previous NX Fusion result
-(`exefs/`, `romfs/`, `contents/`, `merged_*.zip`), it is replaced
+(`exefs/`, `romfs/`, `contents/`, `<title>+v*.zip`), it is replaced
 automatically. Any other non-empty folder is refused unless you tick
 **Overwrite output folder** under Advanced, so an unrelated folder cannot be
 wiped by accident.
 
-The app writes its temp work folder **inside the output folder**
-(`.nxfusion-work`), then removes it. Keeping it beside the output avoids
-copying multi-GB NCAs across drives. Tick **Keep temp files** under Advanced
-if you want to inspect intermediate NCAs.
+Unpacked NCAs go to a temporary work folder, which is deleted afterwards.
+By default this is the system temp folder (`$TMPDIR` / `TEMP` / `/tmp`); pick
+another fast disk under **Advanced -> temp folder** or with `--work` if the
+system temp is too small. Tick **Keep temp files** to inspect the intermediate
+NCAs.
+
+### Remembered settings and the nstool download
+
+The app remembers the output base folder, temp folder, nstool path,
+`prod.keys` path and all checkboxes in
+`%APPDATA%\nx-fusion\settings.json` (Linux: `~/.config/nx-fusion/`). No keys
+or game data are stored there, only paths.
+
+If nstool is missing, press **Download** next to the nstool field. It fetches
+the matching nstool 1.9.2 build for Windows / Linux / macOS into the app's own
+tools folder and fills in the path for you.
 
 ---
 
@@ -97,8 +122,10 @@ if you want to inspect intermediate NCAs.
    nstool applies the BKTR patch sections against the base and writes the
    complete merged partition - no `--onlyupdated`, no manual overlay of the
    base afterwards.
-6. **Overlay DLC**: every add-on Data NCA is extracted straight into `romfs/`.
-   DLC file lists are added to the expected set.
+6. **Overlay DLC**: the DLC `.nsp` is a PFS0 container, so it is unpacked to
+   its NCAs first. Each add-on Data NCA is a `PublicData` NCA, and its RomFS
+   is extracted with `-x /0` straight into `romfs/` - no BKTR merge is
+   involved for DLC. DLC file lists are added to the expected set.
 7. **Verify** (on by default): re-walk `exefs/` and `romfs/` and compare them
    file-by-file with the lists nstool reported. A missing or extra file fails
    the job instead of producing a quietly broken tree.
@@ -128,8 +155,8 @@ The same executable has a CLI:
 
 ```
 nx-fusion --cli -b <base.xci|base.nsp> [-u <update.nsp>]... [-a <addon.nsp>]... -o <folder>
-             [--atmosphere] [--zip] [--no-verify] [--keep-temp] [--force]
-             [--nstool <path>] [--keys <path>]
+             [--auto-name] [--work <dir>] [--atmosphere] [--zip] [--no-verify]
+             [--keep-temp] [--force] [--nstool <path>] [--keys <path>]
 ```
 
 Examples:
@@ -137,12 +164,16 @@ Examples:
 ```bat
 nx-fusion --cli -b Metroid\ Dread.xci -u "Metroid Dread v65536.nsp" -u "Metroid Dread v327680.nsp" -o .\out\metroid --force
 
-nx-fusion --cli -b game.xci -u update.nsp -a dlc1.nsp -a dlc2.nsp -o .\out\game --atmosphere --zip
+nx-fusion --cli -b game.xci -u update.nsp -a dlc1.nsp -a dlc2.nsp -o .\out --auto-name --atmosphere --zip
+
+nx-fusion --cli -b game.xci -u update.nsp -a dlc1.nsp -o .\out\game --work D:\scratch --zip
 ```
 
 `-u` and `-a` are only labels for the user - inputs are classified from their
-metadata, so order and bucket do not affect the result. Use `--help` for the
-full list.
+metadata, so order and bucket do not affect the result. `--auto-name` treats
+`-o` as the parent folder and creates the game-named folder inside it.
+`--work` chooses the temporary work folder (default: the system temp folder).
+`--version` prints the version. Use `--help` for the full list.
 
 Exit code `0` means the tree was produced **and verified**.
 
@@ -201,10 +232,13 @@ cargo run --release -- --gui "base.xci" "update.nsp"
 nx-fusion/
   Cargo.toml
   src/
-    main.rs       entry point, console hiding, --gui / --cli dispatch
+    main.rs       entry point, console handling, --gui / --cli dispatch
     cli.rs        argument parsing and terminal UI
     gui.rs        egui interface (cards, drag & drop, progress, log)
     pipeline.rs   unpack -> classify -> reconstruct -> overlay -> verify -> package
+    probe.rs      fast CNMT probe (classify a dropped file, read the game title)
+    settings.rs   remembered paths/toggles (settings.json)
+    download.rs   nstool download from GitHub releases
     nstool.rs     nstool process wrapper + CNMT / NCA / fstree parsers
   README.md
 ```

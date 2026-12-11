@@ -1,9 +1,13 @@
 //! The desktop UI.
 
+use crate::download::{self, NSTOOL_VERSION};
+use crate::nstool::Nstool;
 use crate::pipeline::{self, Config, Event, Report};
+use crate::probe::Probe;
+use crate::settings::{self, Settings};
 use eframe::egui;
 use egui::{Color32, RichText, Stroke};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -44,6 +48,12 @@ fn file_size(path: &PathBuf) -> u64 {
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|p| p == &path) {
+        list.push(path);
+    }
 }
 
 fn theme(ctx: &egui::Context) {
@@ -95,6 +105,7 @@ pub struct App {
     addons: Vec<PathBuf>,
 
     out: String,
+    work: String,
     nstool: String,
     keys: String,
 
@@ -103,6 +114,12 @@ pub struct App {
     verify: bool,
     keep_temp: bool,
     force: bool,
+    auto_name: bool,
+
+    saved: Settings,
+    downloading: bool,
+    dl_rx: Option<Receiver<download::Progress>>,
+    dl_status: String,
 
     running: bool,
     cancel: Arc<AtomicBool>,
@@ -125,43 +142,33 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
         theme(&cc.egui_ctx);
 
-        let out = std::env::current_dir()
-            .map(|d| d.join("merged").to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "merged".to_string());
+        let st = settings::load();
+        let out = if !st.out_parent.trim().is_empty() {
+            st.out_parent.clone()
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join("merged").to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "merged".to_string())
+        };
 
-        let mut base: Vec<PathBuf> = Vec::new();
-        let mut updates: Vec<PathBuf> = Vec::new();
-        let mut addons: Vec<PathBuf> = Vec::new();
-        for path in initial {
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if ext == "xci" && base.is_empty() {
-                base.push(path);
-            } else if ext == "xci" {
-                updates.push(path);
-            } else if ext == "nsp" && base.is_empty() && updates.is_empty() {
-                base.push(path);
-            } else if ext == "nsp" {
-                updates.push(path);
-            } else {
-                addons.push(path);
-            }
-        }
-
-        Self {
-            base,
-            updates,
-            addons,
+        let mut app = Self {
+            base: Vec::new(),
+            updates: Vec::new(),
+            addons: Vec::new(),
             out,
-            nstool: String::new(),
-            keys: String::new(),
-            atmosphere: false,
-            zip: false,
-            verify: true,
-            keep_temp: false,
-            force: false,
+            work: st.work_dir.clone(),
+            nstool: st.nstool.clone(),
+            keys: st.keys.clone(),
+            atmosphere: st.atmosphere,
+            zip: st.zip,
+            verify: st.verify,
+            keep_temp: st.keep_temp,
+            force: st.force,
+            auto_name: st.auto_name,
+            saved: st,
+            downloading: false,
+            dl_rx: None,
+            dl_status: String::new(),
             running: false,
             cancel: Arc::new(AtomicBool::new(false)),
             rx: None,
@@ -175,6 +182,127 @@ impl App {
             base_rect: egui::Rect::NOTHING,
             updates_rect: egui::Rect::NOTHING,
             addons_rect: egui::Rect::NOTHING,
+        };
+
+        // Files passed on the command line are routed by their own metadata.
+        app.add_paths(3, initial);
+        app
+    }
+
+    fn snapshot(&self) -> Settings {
+        Settings {
+            out_parent: self.out.clone(),
+            work_dir: self.work.clone(),
+            nstool: self.nstool.clone(),
+            keys: self.keys.clone(),
+            atmosphere: self.atmosphere,
+            zip: self.zip,
+            verify: self.verify,
+            keep_temp: self.keep_temp,
+            force: self.force,
+            auto_name: self.auto_name,
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        let snap = self.snapshot();
+        if snap != self.saved {
+            settings::save(&snap);
+            self.saved = snap;
+        }
+    }
+
+    fn tool_pair(&self) -> Option<(PathBuf, PathBuf)> {
+        pipeline::resolve_tools(
+            non_empty(&self.nstool).map(PathBuf::from),
+            non_empty(&self.keys).map(PathBuf::from),
+        )
+        .ok()
+    }
+
+    /// Ask nstool's metadata for the container type. Returns None when the
+    /// probe is unavailable, so the caller can fall back to the drop target.
+    fn probe_kind(&self, path: &Path) -> Option<String> {
+        if pipeline::is_xci(path) {
+            return Some("Application".to_string());
+        }
+        let (nt_exe, keys) = self.tool_pair()?;
+        let nt = Nstool::new(nt_exe, keys);
+        let root = non_empty(&self.work)
+            .map(PathBuf::from)
+            .unwrap_or_else(settings::default_work_dir);
+        Probe::new(&nt, root)
+            .classify(path)
+            .ok()
+            .map(|cnmt| cnmt.kind)
+    }
+
+    fn add_paths(&mut self, requested: usize, paths: Vec<PathBuf>) {
+        for path in paths {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if ext != "xci" && ext != "nsp" {
+                continue;
+            }
+            let kind = self.probe_kind(&path).unwrap_or_default();
+            match kind.as_str() {
+                "Application" => self.base = vec![path],
+                "Patch" => push_unique(&mut self.updates, path),
+                "AddOnContent" => push_unique(&mut self.addons, path),
+                _ => match requested {
+                    0 => self.base = vec![path],
+                    1 => push_unique(&mut self.updates, path),
+                    2 => push_unique(&mut self.addons, path),
+                    _ => {
+                        if self.base.is_empty() || ext == "xci" {
+                            self.base = vec![path];
+                        } else {
+                            push_unique(&mut self.updates, path);
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    fn start_download(&mut self) {
+        let (tx, rx) = mpsc::channel::<download::Progress>();
+        self.dl_rx = Some(rx);
+        self.downloading = true;
+        self.dl_status = "downloading nstool...".to_string();
+        std::thread::spawn(move || download::download(&tx));
+    }
+
+    fn poll_download(&mut self) {
+        let Some(rx) = self.dl_rx.as_ref() else { return };
+        let mut finished = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                download::Progress::Status(s) => self.dl_status = s,
+                download::Progress::Bytes(done, total) => {
+                    self.dl_status = if total > 0 {
+                        format!("nstool: {} / {}", human(done), human(total))
+                    } else {
+                        format!("nstool: {}", human(done))
+                    };
+                }
+                download::Progress::Done(path) => {
+                    self.nstool = path.to_string_lossy().into_owned();
+                    self.dl_status = format!("nstool ready: {}", path.display());
+                    self.downloading = false;
+                    finished = true;
+                }
+                download::Progress::Failed(error) => {
+                    self.dl_status = error;
+                    self.downloading = false;
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.dl_rx = None;
         }
     }
 
@@ -229,6 +357,8 @@ impl App {
             updates: self.updates.clone(),
             addons: self.addons.clone(),
             out: PathBuf::from(self.out.trim()),
+            auto_name: self.auto_name,
+            work: non_empty(&self.work).map(PathBuf::from),
             nstool: non_empty(&self.nstool).map(PathBuf::from),
             keys: non_empty(&self.keys).map(PathBuf::from),
             atmosphere: self.atmosphere,
@@ -239,6 +369,8 @@ impl App {
             ..Default::default()
         };
         cfg.cancel = self.cancel.clone();
+        settings::save(&self.snapshot());
+        self.saved = self.snapshot();
 
         let (tx, rx) = mpsc::channel::<Event>();
         self.rx = Some(rx);
@@ -328,7 +460,7 @@ impl App {
                 .add_filter("Switch dump", &["xci", "nsp", "XCI", "NSP"])
                 .pick_files()
             {
-                self.base = paths.into_iter().take(1).collect();
+                self.add_paths(0, paths.into_iter().take(1).collect());
             }
         }
 
@@ -348,7 +480,7 @@ impl App {
                 .add_filter("NSP", &["nsp", "NSP"])
                 .pick_files()
             {
-                self.updates.extend(paths);
+                self.add_paths(1, paths);
             }
         }
 
@@ -368,7 +500,7 @@ impl App {
                 .add_filter("NSP", &["nsp", "NSP"])
                 .pick_files()
             {
-                self.addons.extend(paths);
+                self.add_paths(2, paths);
             }
         }
     }
@@ -398,27 +530,9 @@ impl App {
             }
         });
 
-        for path in dropped {
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if ext != "xci" && ext != "nsp" {
-                continue;
-            }
-            match target {
-                Some(0) => self.base = vec![path],
-                Some(2) => self.addons.push(path),
-                Some(1) => self.updates.push(path),
-                _ => {
-                    if self.base.is_empty() || ext == "xci" {
-                        self.base = vec![path];
-                    } else {
-                        self.updates.push(path);
-                    }
-                }
-            }
-        }
+        // Even when dropped on "updates", the CNMT decides: DLC goes to add-ons,
+        // a base goes to base, an update goes to updates.
+        self.add_paths(target.unwrap_or(3), dropped);
     }
 
     fn output_section(&mut self, ui: &mut egui::Ui) {
@@ -433,11 +547,20 @@ impl App {
                 ui.add_space(2.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Folder").size(12.0).color(MUTED));
+                    let label = if self.auto_name {
+                        "Base folder"
+                    } else {
+                        "Output folder"
+                    };
+                    ui.label(RichText::new(label).size(12.0).color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.out)
-                            .hint_text("where exefs/ and romfs/ will be written")
-                            .desired_width((ui.available_width() - 100.0).max(140.0)),
+                            .hint_text(if self.auto_name {
+                                "the game folder is created inside this folder"
+                            } else {
+                                "where exefs/ and romfs/ will be written"
+                            })
+                            .desired_width((ui.available_width() - 105.0).max(140.0)),
                     );
                     if ui.button("Browse").clicked() {
                         if let Some(dir) = rfd::FileDialog::new()
@@ -450,6 +573,20 @@ impl App {
                 });
 
                 ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.auto_name,
+                    RichText::new("Name the output folder after the game").size(12.5),
+                );
+                ui.label(
+                    RichText::new(if self.auto_name {
+                        "      e.g.  <base folder>/the-legend-of-zelda-breath-of-the-wild"
+                    } else {
+                        "      exefs/ and romfs/ are written directly in the folder above."
+                    })
+                    .size(11.0)
+                    .color(MUTED),
+                );
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new("exefs/ + romfs/ are always written - that is the merged game.")
                         .size(11.5)
@@ -475,6 +612,13 @@ impl App {
                     &mut self.zip,
                     RichText::new("Also pack the merged tree into one .zip").size(12.5),
                 );
+                ui.label(
+                    RichText::new(
+                        "      <title>+v<version>+<add-on>+...zip, e.g. the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1.zip",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
+                );
             });
     }
 
@@ -494,7 +638,7 @@ impl App {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.nstool)
                                     .hint_text("auto-detect: next to this app, bin/, PATH")
-                                    .desired_width((ui.available_width() - 40.0).max(140.0)),
+                                    .desired_width((ui.available_width() - 150.0).max(120.0)),
                             );
                             if ui.button("...").clicked() {
                                 if let Some(f) = rfd::FileDialog::new()
@@ -504,7 +648,26 @@ impl App {
                                     self.nstool = f.to_string_lossy().into_owned();
                                 }
                             }
+                            let label = if self.downloading {
+                                "Downloading..."
+                            } else {
+                                "Download"
+                            };
+                            if ui
+                                .add_enabled(!self.downloading, egui::Button::new(label))
+                                .on_hover_text(format!(
+                                    "Download nstool {NSTOOL_VERSION} for this system"
+                                ))
+                                .clicked()
+                            {
+                                self.start_download();
+                            }
                         });
+                        if !self.downloading && !self.dl_status.is_empty() {
+                            ui.label(
+                                RichText::new(&self.dl_status).size(11.0).color(MUTED),
+                            );
+                        }
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("prod.keys").size(12.0).color(MUTED));
                             ui.add(
@@ -521,6 +684,29 @@ impl App {
                                 }
                             }
                         });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("temp folder").size(12.0).color(MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.work)
+                                    .hint_text("empty = the system temp folder")
+                                    .desired_width((ui.available_width() - 105.0).max(140.0)),
+                            );
+                            if ui.button("Browse").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_title("Choose the temporary work folder")
+                                    .pick_folder()
+                                {
+                                    self.work = dir.to_string_lossy().into_owned();
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new(
+                                "      Unpacked NCAs are written here; use a fast disk with enough room (the game plus its update and DLC).",
+                            )
+                            .size(11.0)
+                            .color(MUTED),
+                        );
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.verify, "Verify every file against nstool");
@@ -882,6 +1068,8 @@ fn input_card(
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_download();
+        self.persist_settings();
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -906,6 +1094,10 @@ impl eframe::App for App {
         if self.running {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(90));
+        }
+        if self.downloading {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
 
