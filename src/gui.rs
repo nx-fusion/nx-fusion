@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Palette
@@ -99,6 +99,18 @@ struct CardOut {
     add: bool,
 }
 
+/// What a background file/folder dialog is being opened for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Base,
+    Updates,
+    Addons,
+    OutFolder,
+    WorkFolder,
+    Nstool,
+    Keys,
+}
+
 pub struct App {
     base: Vec<PathBuf>,
     updates: Vec<PathBuf>,
@@ -110,6 +122,7 @@ pub struct App {
     keys: String,
 
     atmosphere: bool,
+    separate_addons: bool,
     zip: bool,
     verify: bool,
     keep_temp: bool,
@@ -117,6 +130,7 @@ pub struct App {
     auto_name: bool,
 
     saved: Settings,
+    pick_rx: Option<Receiver<(Pick, Vec<PathBuf>)>>,
     downloading: bool,
     dl_rx: Option<Receiver<download::Progress>>,
     dl_status: String,
@@ -160,12 +174,14 @@ impl App {
             nstool: st.nstool.clone(),
             keys: st.keys.clone(),
             atmosphere: st.atmosphere,
+            separate_addons: st.separate_addons,
             zip: st.zip,
             verify: st.verify,
             keep_temp: st.keep_temp,
             force: st.force,
             auto_name: st.auto_name,
             saved: st,
+            pick_rx: None,
             downloading: false,
             dl_rx: None,
             dl_status: String::new(),
@@ -196,6 +212,7 @@ impl App {
             nstool: self.nstool.clone(),
             keys: self.keys.clone(),
             atmosphere: self.atmosphere,
+            separate_addons: self.separate_addons,
             zip: self.zip,
             verify: self.verify,
             keep_temp: self.keep_temp,
@@ -306,6 +323,98 @@ impl App {
         }
     }
 
+    fn picker_open(&self) -> bool {
+        self.pick_rx.is_some()
+    }
+
+    /// Show a native dialog on a worker thread so the compositor never marks
+    /// the window as "not responding" while the picker is open.
+    fn spawn_picker<F>(&mut self, pick: Pick, f: F)
+    where
+        F: FnOnce() -> Vec<PathBuf> + Send + 'static,
+    {
+        if self.pick_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pick_rx = Some(rx);
+        #[cfg(not(target_os = "macos"))]
+        std::thread::spawn(move || {
+            let _ = tx.send((pick, f()));
+        });
+        #[cfg(target_os = "macos")]
+        {
+            // AppKit dialogs must run on the main thread.
+            let _ = tx.send((pick, f()));
+        }
+    }
+
+    fn pick_files(&mut self, pick: Pick, title: &'static str) {
+        self.spawn_picker(pick, move || {
+            rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("Switch dump", &["xci", "nsp", "XCI", "NSP"])
+                .pick_files()
+                .unwrap_or_default()
+        });
+    }
+
+    fn pick_any_file(&mut self, pick: Pick, title: &'static str) {
+        self.spawn_picker(pick, move || {
+            rfd::FileDialog::new()
+                .set_title(title)
+                .pick_file()
+                .into_iter()
+                .collect()
+        });
+    }
+
+    fn pick_folder(&mut self, pick: Pick, title: &'static str) {
+        self.spawn_picker(pick, move || {
+            rfd::FileDialog::new()
+                .set_title(title)
+                .pick_folder()
+                .into_iter()
+                .collect()
+        });
+    }
+
+    fn poll_pick(&mut self) {
+        let Some(rx) = self.pick_rx.as_ref() else { return };
+        if let Ok((pick, paths)) = rx.try_recv() {
+            self.pick_rx = None;
+            self.apply_pick(pick, paths);
+        }
+    }
+
+    fn apply_pick(&mut self, pick: Pick, paths: Vec<PathBuf>) {
+        match pick {
+            Pick::Base => self.add_paths(0, paths.into_iter().take(1).collect()),
+            Pick::Updates => self.add_paths(1, paths),
+            Pick::Addons => self.add_paths(2, paths),
+            Pick::OutFolder => {
+                if let Some(p) = paths.into_iter().next() {
+                    self.out = p.to_string_lossy().into_owned();
+                }
+            }
+            Pick::WorkFolder => {
+                if let Some(p) = paths.into_iter().next() {
+                    self.work = p.to_string_lossy().into_owned();
+                }
+            }
+            Pick::Nstool => {
+                if let Some(p) = paths.into_iter().next() {
+                    self.nstool = p.to_string_lossy().into_owned();
+                }
+            }
+            Pick::Keys => {
+                if let Some(p) = paths.into_iter().next() {
+                    self.keys = p.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+
     fn poll(&mut self) {
         let Some(rx) = self.rx.as_ref() else { return };
         let mut finished = false;
@@ -362,6 +471,7 @@ impl App {
             nstool: non_empty(&self.nstool).map(PathBuf::from),
             keys: non_empty(&self.keys).map(PathBuf::from),
             atmosphere: self.atmosphere,
+            separate_addons: self.separate_addons,
             zip: self.zip,
             verify: self.verify,
             keep_temp: self.keep_temp,
@@ -454,14 +564,8 @@ impl App {
             true,
         );
         self.base_rect = base.rect;
-        if base.add {
-            if let Some(paths) = rfd::FileDialog::new()
-                .set_title("Select the base game dump")
-                .add_filter("Switch dump", &["xci", "nsp", "XCI", "NSP"])
-                .pick_files()
-            {
-                self.add_paths(0, paths.into_iter().take(1).collect());
-            }
+        if base.add && !self.picker_open() {
+            self.pick_files(Pick::Base, "Select the base game dump");
         }
 
         ui.add_space(4.0);
@@ -474,14 +578,8 @@ impl App {
             false,
         );
         self.updates_rect = updates.rect;
-        if updates.add {
-            if let Some(paths) = rfd::FileDialog::new()
-                .set_title("Select update .nsp files")
-                .add_filter("NSP", &["nsp", "NSP"])
-                .pick_files()
-            {
-                self.add_paths(1, paths);
-            }
+        if updates.add && !self.picker_open() {
+            self.pick_files(Pick::Updates, "Select update .nsp files");
         }
 
         ui.add_space(4.0);
@@ -494,14 +592,8 @@ impl App {
             false,
         );
         self.addons_rect = addons.rect;
-        if addons.add {
-            if let Some(paths) = rfd::FileDialog::new()
-                .set_title("Select add-on / DLC .nsp files")
-                .add_filter("NSP", &["nsp", "NSP"])
-                .pick_files()
-            {
-                self.add_paths(2, paths);
-            }
+        if addons.add && !self.picker_open() {
+            self.pick_files(Pick::Addons, "Select add-on / DLC .nsp files");
         }
     }
 
@@ -562,13 +654,8 @@ impl App {
                             })
                             .desired_width((ui.available_width() - 105.0).max(140.0)),
                     );
-                    if ui.button("Browse").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Choose the output folder")
-                            .pick_folder()
-                        {
-                            self.out = dir.to_string_lossy().into_owned();
-                        }
+                    if ui.button("Browse").clicked() && !self.picker_open() {
+                        self.pick_folder(Pick::OutFolder, "Choose the output folder");
                     }
                 });
 
@@ -609,12 +696,26 @@ impl App {
                     .color(MUTED),
                 );
                 ui.checkbox(
+                    &mut self.separate_addons,
+                    RichText::new(
+                        "Write add-ons as separate aoc1, aoc2, ... folders",
+                    )
+                    .size(12.5),
+                );
+                ui.label(
+                    RichText::new(
+                        "      Use this when another tool expects  exefs/ romfs/ aoc1/ aoc2/  (Savage Wind layout).",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
+                );
+                ui.checkbox(
                     &mut self.zip,
                     RichText::new("Also pack the merged tree into one .zip").size(12.5),
                 );
                 ui.label(
                     RichText::new(
-                        "      <title>+v<version>+<add-on>+...zip, e.g. the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1.zip",
+                        "      <title>+v<version>+<add-on>+<add-on>.zip, e.g. the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1+sxs-tlz2.zip",
                     )
                     .size(11.0)
                     .color(MUTED),
@@ -640,13 +741,8 @@ impl App {
                                     .hint_text("auto-detect: next to this app, bin/, PATH")
                                     .desired_width((ui.available_width() - 150.0).max(120.0)),
                             );
-                            if ui.button("...").clicked() {
-                                if let Some(f) = rfd::FileDialog::new()
-                                    .set_title("Select nstool executable")
-                                    .pick_file()
-                                {
-                                    self.nstool = f.to_string_lossy().into_owned();
-                                }
+                            if ui.button("...").clicked() && !self.picker_open() {
+                                self.pick_any_file(Pick::Nstool, "Select nstool executable");
                             }
                             let label = if self.downloading {
                                 "Downloading..."
@@ -675,13 +771,8 @@ impl App {
                                     .hint_text("auto-detect: switch/prod.keys, .switch/prod.keys")
                                     .desired_width((ui.available_width() - 40.0).max(140.0)),
                             );
-                            if ui.button("...").clicked() {
-                                if let Some(f) = rfd::FileDialog::new()
-                                    .set_title("Select prod.keys")
-                                    .pick_file()
-                                {
-                                    self.keys = f.to_string_lossy().into_owned();
-                                }
+                            if ui.button("...").clicked() && !self.picker_open() {
+                                self.pick_any_file(Pick::Keys, "Select prod.keys");
                             }
                         });
                         ui.horizontal(|ui| {
@@ -691,13 +782,8 @@ impl App {
                                     .hint_text("empty = the system temp folder")
                                     .desired_width((ui.available_width() - 105.0).max(140.0)),
                             );
-                            if ui.button("Browse").clicked() {
-                                if let Some(dir) = rfd::FileDialog::new()
-                                    .set_title("Choose the temporary work folder")
-                                    .pick_folder()
-                                {
-                                    self.work = dir.to_string_lossy().into_owned();
-                                }
+                            if ui.button("Browse").clicked() && !self.picker_open() {
+                                self.pick_folder(Pick::WorkFolder, "Choose the temporary work folder");
                             }
                         });
                         ui.label(
@@ -899,7 +985,7 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(220.0)
+                        .max_height(660.0)
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
@@ -1068,15 +1154,18 @@ fn input_card(
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_pick();
         self.poll_download();
         self.persist_settings();
 
         egui::CentralPanel::default().show(ui, |ui| {
+            // The header stays put; only the settings/log below it scroll.
+            ui.add_space(6.0);
+            self.header(ui);
+
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add_space(6.0);
-                    self.header(ui);
                     self.inputs(ui);
                     ui.add_space(6.0);
                     self.output_section(ui);
@@ -1093,11 +1182,11 @@ impl eframe::App for App {
 
         if self.running {
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(90));
+                .request_repaint_after(Duration::from_millis(90));
         }
-        if self.downloading {
+        if self.downloading || self.picker_open() {
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(120));
+                .request_repaint_after(Duration::from_millis(120));
         }
     }
 

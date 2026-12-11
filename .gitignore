@@ -12,3 +12,16 @@ rustc-ice-*.txt
 
 # Uncomment this for library crates (not binaries)
 # Cargo.lock
+
+# Downloaded tools
+tools/
+
+# Default output folder
+merged/
+
+# LLM conversations
+llm/
+
+# tmp
+.tmp/
+tmp/

@@ -67,9 +67,18 @@ not have to type a version number anywhere.
 | --- | --- | --- |
 | `exefs/` + `romfs/` | The fully merged game: base files with the update's patched files applied on top, plus DLC overlays | LayeredFS folders, extracting assets, comparing, repacking |
 | `contents/<TITLE ID>/exefs\|romfs/` (optional) | Same tree in Atmosphere's per-title mod layout | SD card `/atmosphere/contents/<TITLE ID>/`, Ryujinx mods, "the layout BotW mods need" |
-| `<title>+v<version>+<add-on>.zip` (optional) | One archive of `exefs/` + `romfs/` | Moving the result around, archiving |
+| `aoc1/`, `aoc2/`, ... (optional) | Each DLC extracted into its own folder instead of overlaid on `romfs/` | Build pipelines that expect `exefs/ romfs/ aoc1/ aoc2/` (Savage Wind layout) |
+| `<title>+v<version>+<add-on>+<add-on>.zip` (optional) | One archive of `exefs/`, `romfs/` and any `aocN/` folders | Moving the result around, archiving |
 
-`exefs/` and `romfs/` are always written; the other two are opt-in checkboxes.
+`exefs/` and `romfs/` are always written; the other outputs are opt-in checkboxes.
+
+**Separate add-on folders.** Tick **Write add-ons as separate aoc1, aoc2, ...
+folders** when another tool expects the extraction-style layout
+`exefs/ romfs/ aoc1/ aoc2/` instead of a DLC-merged `romfs/` (this is what
+Savage Wind uses). Each add-on is written to `aoc1`, `aoc2`, ... in ascending
+add-on title-id order (so BotW's `01007EF00011F001` becomes `aoc1`, `F002`
+becomes `aoc2`), and is verified against its own nstool file list. In this
+mode `romfs/` contains the base + update only.
 
 The merged folder and the ZIP are **named after the game**, read from the
 base's Control metadata. Spaces become dashes, so *The Legend of Zelda: Breath
@@ -125,7 +134,9 @@ tools folder and fills in the path for you.
 6. **Overlay DLC**: the DLC `.nsp` is a PFS0 container, so it is unpacked to
    its NCAs first. Each add-on Data NCA is a `PublicData` NCA, and its RomFS
    is extracted with `-x /0` straight into `romfs/` - no BKTR merge is
-   involved for DLC. DLC file lists are added to the expected set.
+   involved for DLC. DLC file lists are added to the expected set. With
+   **separate add-ons**, each DLC is extracted into `aoc1/`, `aoc2/`, ... and
+   verified against its own list instead.
 7. **Verify** (on by default): re-walk `exefs/` and `romfs/` and compare them
    file-by-file with the lists nstool reported. A missing or extra file fails
    the job instead of producing a quietly broken tree.
@@ -155,8 +166,8 @@ The same executable has a CLI:
 
 ```
 nx-fusion --cli -b <base.xci|base.nsp> [-u <update.nsp>]... [-a <addon.nsp>]... -o <folder>
-             [--auto-name] [--work <dir>] [--atmosphere] [--zip] [--no-verify]
-             [--keep-temp] [--force] [--nstool <path>] [--keys <path>]
+             [--auto-name] [--work <dir>] [--separate-addons] [--atmosphere] [--zip]
+             [--no-verify] [--keep-temp] [--force] [--nstool <path>] [--keys <path>]
 ```
 
 Examples:
@@ -173,6 +184,8 @@ nx-fusion --cli -b game.xci -u update.nsp -a dlc1.nsp -o .\out\game --work D:\sc
 metadata, so order and bucket do not affect the result. `--auto-name` treats
 `-o` as the parent folder and creates the game-named folder inside it.
 `--work` chooses the temporary work folder (default: the system temp folder).
+`--separate-addons` writes `aoc1/`, `aoc2/`, ... instead of merging DLC into
+`romfs/` (the Savage Wind layout).
 `--version` prints the version. Use `--help` for the full list.
 
 Exit code `0` means the tree was produced **and verified**.

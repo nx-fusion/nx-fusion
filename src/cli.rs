@@ -9,13 +9,14 @@ const HELP: &str = r#"NX Fusion - merge a Switch base game, updates and add-ons 
 
 USAGE
   nx-fusion --cli -b <base.xci|base.nsp> [-u <update.nsp>]... [-a <addon.nsp>]... -o <folder>
-              [--auto-name] [--work <dir>] [--atmosphere] [--zip] [--no-verify]
-              [--keep-temp] [--force] [--nstool <path>] [--keys <path>]
+              [--auto-name] [--work <dir>] [--separate-addons] [--atmosphere] [--zip]
+              [--no-verify] [--keep-temp] [--force] [--nstool <path>] [--keys <path>]
 
 OUTPUT
   <folder>/exefs/          always
   <folder>/romfs/          always
   <folder>/contents/<TITLEID>/exefs|romfs/   with --atmosphere (Atmosphere / BotW mod layout)
+  <folder>/aoc1/, <folder>/aoc2/, ...          with --separate-addons
   <folder>/<title>+v<version>+<add-on>.zip   with --zip
 
   With --auto-name, -o is the parent folder and the final folder is named
@@ -64,6 +65,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             "--work" | "--temp" => cfg.work = Some(PathBuf::from(next(arg)?)),
             "--nstool" => cfg.nstool = Some(PathBuf::from(next(arg)?)),
             "--keys" => cfg.keys = Some(PathBuf::from(next(arg)?)),
+            "--separate-addons" | "--savage" => cfg.separate_addons = true,
             "--atmosphere" | "--sd" | "--contents" => cfg.atmosphere = true,
             "--zip" => cfg.zip = true,
             "--no-verify" => cfg.verify = false,

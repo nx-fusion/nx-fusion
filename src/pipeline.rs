@@ -30,6 +30,9 @@ pub struct Config {
     pub keys: Option<PathBuf>,
     /// Also write `contents/<TITLEID>/exefs|romfs` (Atmosphere / emulator mods, BotW style).
     pub atmosphere: bool,
+    /// Write each DLC to its own `aoc1`, `aoc2`, ... folder instead of
+    /// overlaying it into `romfs/` (the Savage Wind / build-pipeline layout).
+    pub separate_addons: bool,
     /// Also write a single .zip of the merged tree.
     pub zip: bool,
     pub verify: bool,
@@ -94,6 +97,17 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Lowercased, forward-slash relative paths of every file in `dir`.
+fn set_in(dir: &Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for f in files_in(dir) {
+        if let Ok(rel) = f.strip_prefix(dir) {
+            set.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase());
+        }
+    }
+    set
+}
+
 fn dir_bytes(dir: &Path) -> u64 {
     files_in(dir)
         .iter()
@@ -110,10 +124,15 @@ fn only_previous_output(dir: &Path, zip_prefix: &str) -> bool {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();
+        let aoc = name
+            .strip_prefix("aoc")
+            .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false);
         let known = name == "exefs"
             || name == "romfs"
             || name == "contents"
             || name == ".nxfusion-work"
+            || aoc
             || (name.starts_with("merged_") && name.ends_with(".zip"))
             || (name.starts_with(zip_prefix) && name.ends_with(".zip"));
         if !known {
@@ -637,7 +656,28 @@ fn tree_target(path: &str) -> Option<(bool, String)> {
 // Package
 // ---------------------------------------------------------------------------
 
-fn zip_tree(zip_path: &Path, exefs: &Path, romfs: &Path, sink: Sink) -> Result<u64, String> {
+/// `<title>+v<version>+<add-on>+...zip` - one token per merged DLC.
+fn zip_name(folder_name: &str, version: u64, addon_labels: &[String]) -> String {
+    let mut tokens = vec![folder_name.to_string(), format!("v{version}")];
+    for label in addon_labels {
+        let stem = Path::new(label)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| label.clone());
+        let token = slug(&stem);
+        if !token.is_empty() && !tokens.iter().any(|t| t == &token) {
+            tokens.push(token);
+        }
+    }
+    let mut name = format!("{}.zip", tokens.join("+"));
+    if name.len() > 180 {
+        name.truncate(176);
+        name.push_str(".zip");
+    }
+    name
+}
+
+fn zip_tree(zip_path: &Path, roots: &[(String, PathBuf)], sink: Sink) -> Result<u64, String> {
     let file = fs::File::create(zip_path).map_err(|e| format!("cannot create {}: {e}", zip_path.display()))?;
     let mut writer = zip::ZipWriter::new(file);
     let options: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
@@ -645,7 +685,7 @@ fn zip_tree(zip_path: &Path, exefs: &Path, romfs: &Path, sink: Sink) -> Result<u
         .large_file(true);
 
     let mut count = 0u64;
-    for (root, name) in [(exefs, "exefs"), (romfs, "romfs")] {
+    for (name, root) in roots {
         for path in files_in(root) {
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
             let entry = format!("{name}/{}", rel.to_string_lossy().replace('\\', "/"));
@@ -1007,8 +1047,13 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
         return Err(format!("nstool could not decrypt part of the dump.{hint}\n{}", run_out.tail(20)));
     }
 
-    // ---- DLC overlays -----------------------------------------------------
+    // ---- DLC overlays / separate aoc folders ------------------------------
+    // By default each add-on is laid over romfs/. In "separate" mode each DLC
+    // gets its own aoc1, aoc2, ... folder next to exefs/ and romfs/.
     let mut addon_labels: Vec<String> = Vec::new();
+    let mut addon_expected: Vec<(String, HashSet<String>)> = Vec::new();
+    let base_romfs_count = expected_romfs.len() as u64;
+    let mut aoc_number = 0usize;
     for dlc in &chosen_addons {
         engine.check_cancel()?;
         let mut data_ids = dlc.primary.content_ids("Data");
@@ -1028,6 +1073,19 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
             continue;
         }
 
+        aoc_number += 1;
+        let folder = format!("aoc{aoc_number}");
+        let dest = if cfg.separate_addons {
+            out.join(&folder)
+        } else {
+            romfs_out.clone()
+        };
+        if cfg.separate_addons {
+            fs::create_dir_all(&dest)
+                .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+        }
+
+        let mut dlc_expected: HashSet<String> = HashSet::new();
         for id in data_ids {
             let Some(nca) = engine.find_content_nca(&dlc.dir, &id) else {
                 log(sink, format!("    ! add-on NCA {id} missing from {}", dlc.dir.display()));
@@ -1047,20 +1105,39 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
             for path in &tree {
                 if let Some((is_exefs, rel)) = tree_target(path) {
                     if !is_exefs {
-                        expected_romfs.insert(rel.to_lowercase());
+                        let rel = rel.to_lowercase();
+                        if cfg.separate_addons {
+                            dlc_expected.insert(rel.clone());
+                        } else {
+                            expected_romfs.insert(rel.clone());
+                        }
                         added.insert(rel);
                     }
                 }
             }
-            let base_count = expected_romfs.len() as u64;
             let dlc_total = added.len() as u64;
-            log(
-                sink,
-                format!("==> Overlaying add-on {} ({} files)", dlc.primary.title_id, dlc_total),
-            );
+            let done_base = if cfg.separate_addons {
+                base_romfs_count
+            } else {
+                expected_romfs.len() as u64
+            };
+            if cfg.separate_addons {
+                log(
+                    sink,
+                    format!(
+                        "==> Extracting add-on {} -> {folder}/ ({} files)",
+                        dlc.primary.title_id, dlc_total
+                    ),
+                );
+            } else {
+                log(
+                    sink,
+                    format!("==> Overlaying add-on {} ({} files)", dlc.primary.title_id, dlc_total),
+                );
+            }
 
             let nca_s = nca.to_string_lossy().into_owned();
-            let dst_s = romfs_out.to_string_lossy().into_owned();
+            let dst_s = dest.to_string_lossy().into_owned();
             let mut a: Vec<String> = Vec::new();
             if let Some(t) = &tik {
                 a.push("--tik".into());
@@ -1078,7 +1155,11 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
                 if line.starts_with("Saving ") {
                     written += 1;
                     if written % 256 == 0 {
-                        engine.progress(base_count + written.min(dlc_total), base_count + dlc_total, "Add-ons");
+                        engine.progress(
+                            done_base + written.min(dlc_total),
+                            done_base + dlc_total,
+                            "Add-ons",
+                        );
                     }
                 }
             })?;
@@ -1086,57 +1167,76 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
                 return Err(format!("add-on extraction failed:\n{}", res.tail(20)));
             }
         }
+        if cfg.separate_addons {
+            addon_expected.push((folder, dlc_expected));
+        }
         addon_labels.push(dlc.label.clone());
     }
 
     // ---- verify -----------------------------------------------------------
     if cfg.verify {
         stage(sink, "Verifying");
-        let mut actual_exefs: HashSet<String> = HashSet::new();
-        for f in files_in(&exefs_out) {
-            if let Ok(rel) = f.strip_prefix(&exefs_out) {
-                actual_exefs.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase());
-            }
-        }
-        let mut actual_romfs: HashSet<String> = HashSet::new();
-        for f in files_in(&romfs_out) {
-            if let Ok(rel) = f.strip_prefix(&romfs_out) {
-                actual_romfs.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase());
-            }
-        }
+        let actual_exefs = set_in(&exefs_out);
+        let actual_romfs = set_in(&romfs_out);
 
         let missing_exefs: Vec<&String> = expected_exefs.difference(&actual_exefs).collect();
         let extra_exefs: Vec<&String> = actual_exefs.difference(&expected_exefs).collect();
         let missing_romfs: Vec<&String> = expected_romfs.difference(&actual_romfs).collect();
         let extra_romfs: Vec<&String> = actual_romfs.difference(&expected_romfs).collect();
 
-        if !missing_exefs.is_empty() || !extra_exefs.is_empty() || !missing_romfs.is_empty() || !extra_romfs.is_empty() {
-            let mut msg = format!(
-                "verification failed: exefs {} missing / {} extra, romfs {} missing / {} extra",
-                missing_exefs.len(),
-                extra_exefs.len(),
-                missing_romfs.len(),
-                extra_romfs.len()
-            );
-            for p in missing_romfs.iter().take(10) {
-                msg.push_str(&format!("\n  missing romfs: {p}"));
-            }
-            for p in extra_romfs.iter().take(10) {
-                msg.push_str(&format!("\n  extra romfs:   {p}"));
-            }
-            for p in missing_exefs.iter().take(10) {
-                msg.push_str(&format!("\n  missing exefs: {p}"));
-            }
-            return Err(msg);
-        }
-        log(
-            sink,
-            format!(
-                "    ok: {} exefs + {} romfs files match nstool's tree",
-                actual_exefs.len(),
-                actual_romfs.len()
-            ),
+        let mut summary = format!(
+            "exefs {} missing / {} extra, romfs {} missing / {} extra",
+            missing_exefs.len(),
+            extra_exefs.len(),
+            missing_romfs.len(),
+            extra_romfs.len()
         );
+        let mut details: Vec<String> = Vec::new();
+        for p in missing_romfs.iter().take(10) {
+            details.push(format!("  missing romfs: {p}"));
+        }
+        for p in extra_romfs.iter().take(10) {
+            details.push(format!("  extra romfs:   {p}"));
+        }
+        for p in missing_exefs.iter().take(10) {
+            details.push(format!("  missing exefs: {p}"));
+        }
+        for p in extra_exefs.iter().take(10) {
+            details.push(format!("  extra exefs:   {p}"));
+        }
+
+        for (folder, expected) in &addon_expected {
+            let actual = set_in(&out.join(folder));
+            let missing: Vec<&String> = expected.difference(&actual).collect();
+            let extra: Vec<&String> = actual.difference(expected).collect();
+            if !missing.is_empty() || !extra.is_empty() {
+                summary.push_str(&format!(
+                    ", {folder} {} missing / {} extra",
+                    missing.len(),
+                    extra.len()
+                ));
+                for p in missing.iter().take(10) {
+                    details.push(format!("  missing {folder}: {p}"));
+                }
+                for p in extra.iter().take(10) {
+                    details.push(format!("  extra {folder}:   {p}"));
+                }
+            }
+        }
+
+        if !details.is_empty() {
+            return Err(format!("verification failed: {summary}\n{}", details.join("\n")));
+        }
+
+        let mut ok = format!(
+            "    ok: {} exefs + {} romfs files match nstool's tree",
+            actual_exefs.len(),
+            actual_romfs.len()
+        );
+        for (folder, expected) in &addon_expected {
+            ok.push_str(&format!(", {folder} {} files", expected.len()));
+        }
+        log(sink, ok);
     }
 
     // ---- package extras ---------------------------------------------------
@@ -1158,28 +1258,29 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
         extras.push(format!("contents/{tid} ({copied} files)"));
     }
 
+    if cfg.separate_addons {
+        for (name, expected) in &addon_expected {
+            extras.push(format!("{name}/ ({} files)", expected.len()));
+        }
+    }
+
     if cfg.zip {
         stage(sink, "Writing ZIP archive");
         // <title>+v<version>+<addon>+<addon>.zip, e.g.
         // the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1+sxs-tlz2.zip
-        let mut tokens = vec![folder_name.clone(), format!("v{version}")];
-        for addon in &chosen_addons {
-            let stem = Path::new(&addon.label)
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| addon.label.clone());
-            let token = slug(&stem);
-            if !token.is_empty() && !tokens.iter().any(|t| t == &token) {
-                tokens.push(token);
+        let labels: Vec<String> = chosen_addons.iter().map(|a| a.label.clone()).collect();
+        let name = zip_name(&folder_name, version, &labels);
+        let zip_path = out.join(&name);
+        let mut roots: Vec<(String, PathBuf)> = vec![
+            ("exefs".to_string(), exefs_out.clone()),
+            ("romfs".to_string(), romfs_out.clone()),
+        ];
+        if cfg.separate_addons {
+            for (folder, _) in &addon_expected {
+                roots.push((folder.clone(), out.join(folder)));
             }
         }
-        let mut name = format!("{}.zip", tokens.join("+"));
-        if name.len() > 180 {
-            name.truncate(176);
-            name.push_str(".zip");
-        }
-        let zip_path = out.join(&name);
-        let counted = zip_tree(&zip_path, &exefs_out, &romfs_out, engine.sink)?;
+        let counted = zip_tree(&zip_path, &roots, engine.sink)?;
         let bytes = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
         log(sink, format!("    {name}: {counted} files, {}", human(bytes)));
         extras.push(format!("{name} ({})", human(bytes)));
@@ -1188,7 +1289,12 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
     // ---- report -----------------------------------------------------------
     let exefs_files = files_in(&exefs_out).len() as u64;
     let romfs_files = files_in(&romfs_out).len() as u64;
-    let bytes = dir_bytes(&romfs_out) + dir_bytes(&exefs_out);
+    let mut bytes = dir_bytes(&romfs_out) + dir_bytes(&exefs_out);
+    if cfg.separate_addons {
+        for (folder, _) in &addon_expected {
+            bytes += dir_bytes(&out.join(folder));
+        }
+    }
 
     Ok(Report {
         out_dir: out.to_path_buf(),
@@ -1204,4 +1310,30 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
         seconds: started.elapsed().as_secs_f64(),
         extras,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{only_previous_output, zip_name};
+
+    #[test]
+    fn previous_output_accepts_aoc_folders() {
+        let dir = std::env::temp_dir().join(format!("nx-fusion-prev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("exefs")).unwrap();
+        std::fs::create_dir_all(dir.join("aoc1")).unwrap();
+        assert!(only_previous_output(&dir, "game+v1"));
+        std::fs::write(dir.join("holiday-photo.jpg"), b"x").unwrap();
+        assert!(!only_previous_output(&dir, "game+v1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_name_includes_every_addon() {
+        let labels = vec!["sxs-tlz1.nsp".to_string(), "sxs-tlz2.nsp".to_string()];
+        assert_eq!(
+            zip_name("the-legend-of-zelda-breath-of-the-wild", 1114112, &labels),
+            "the-legend-of-zelda-breath-of-the-wild+v1114112+sxs-tlz1+sxs-tlz2.zip"
+        );
+    }
 }

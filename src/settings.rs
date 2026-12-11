@@ -21,6 +21,7 @@ pub struct Settings {
     pub nstool: String,
     pub keys: String,
     pub atmosphere: bool,
+    pub separate_addons: bool,
     pub zip: bool,
     #[serde(default = "yes")]
     pub verify: bool,
@@ -38,6 +39,7 @@ impl Default for Settings {
             nstool: String::new(),
             keys: String::new(),
             atmosphere: false,
+            separate_addons: false,
             zip: false,
             verify: true,
             keep_temp: false,
