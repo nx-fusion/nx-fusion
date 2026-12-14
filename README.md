@@ -19,7 +19,9 @@ framework from Zed) with a matching
 command-line mode in the same binary. It runs on Windows, Linux and macOS.
 All decryption, CNMT inspection and the Patch RomFS (BKTR) reconstruction is
 delegated to **nstool 1.9.2**, which can be bundled next to the app or
-downloaded with one click.
+downloaded with one click. nx-fusion ships its own build of nstool: upstream
+1.9.2 plus one fix for update NCAs that carry an empty BKTR patch table, where
+upstream 1.9.2 segfaults.
 
 Everything happens locally. Dumps and keys never leave the machine.
 
@@ -109,8 +111,11 @@ The app remembers the output base folder, temp folder, nstool path,
 or game data are stored there, only paths.
 
 If nstool is missing, press **Download** next to the nstool field. It fetches
-the matching nstool 1.9.2 build for Windows / Linux / macOS into the app's own
-tools folder and fills in the path for you.
+the matching **nx-fusion** nstool 1.9.2 build for Windows / Linux / macOS from
+the fork's GitHub releases into the app's own tools folder and fills in the
+path for you. The official 1.9.2 build also works, but it segfaults on updates
+with an empty BKTR patch table; the app detects that crash and points you at
+the Download button.
 
 ---
 
@@ -204,6 +209,21 @@ supported platform and upload the zips to the `nx-fusion-builds` bucket:
 | `nx-fusion-linux-x64-v<version>.zip` | Linux, 64-bit |
 | `nx-fusion-osx-arm64-v<version>.zip` | Apple silicon Macs (M1 and later) |
 | `nx-fusion-osx-x64-v<version>.zip` | Intel Macs |
+
+macOS archives include both the command-line executable and `NX Fusion.app`.
+To use automatic tool discovery with the app, put `nstool` and your `switch/`
+keys folder next to the `.app`, or select their paths under Advanced.
+
+On Linux, the window icon is built in. To also add NX Fusion to your desktop
+application launcher, install the executable and the included desktop entry
+and icon into your user directory (ensure `~/.local/bin` is on your `PATH`):
+
+```sh
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
+install -m 755 nx-fusion ~/.local/bin/nx-fusion
+install -m 644 com.nxfusion.app.desktop ~/.local/share/applications/
+install -m 644 com.nxfusion.app.png ~/.local/share/icons/hicolor/512x512/apps/
+```
 
 The version shown in the app header (`v1.2.1`) is the same number as the
 file name. Pushes to `main` also build all four so breakage shows early, but

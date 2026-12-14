@@ -3820,10 +3820,12 @@ dependencies = [
 
 [[package]]
 name = "nx-fusion"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
+ "embed-resource",
  "gpui-ce",
  "gpui_ce_platform",
+ "image",
  "rfd",
  "serde",
  "serde_json",
