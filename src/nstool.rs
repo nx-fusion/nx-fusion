@@ -17,11 +17,26 @@ pub struct Nstool {
 pub struct RunOutput {
     pub code: i32,
     pub text: String,
+    /// True when nstool died on a signal (segfault, abort) instead of exiting.
+    pub crashed: bool,
 }
 
 impl RunOutput {
     pub fn ok(&self) -> bool {
         self.code == 0
+    }
+
+    /// Hint shown when nstool segfaults. 1.9.2 dereferences an empty BKTR
+    /// subsection table, which some update NCAs legitimately have.
+    pub fn crash_hint(&self) -> Option<&'static str> {
+        if !self.crashed {
+            return None;
+        }
+        Some(
+            "nstool crashed instead of reporting an error.\n\
+             nstool 1.9.2 has a known bug with update NCAs that have an empty RomFS patch table.\n\
+             Press Download next to the nstool field to fetch the patched build, or pick it under Advanced.",
+        )
     }
 
     pub fn tail(&self, lines: usize) -> String {
@@ -123,9 +138,24 @@ impl Nstool {
             }
         }
 
+        #[cfg(unix)]
+        let crashed = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal().is_some()
+        };
+        // STATUS_ACCESS_VIOLATION, STATUS_CONTROL_C_EXIT, STATUS_STACK_BUFFER_OVERRUN.
+        #[cfg(windows)]
+        let crashed = matches!(
+            status.code(),
+            Some(-1073741819) | Some(-1073741510) | Some(-1073740791)
+        );
+        #[cfg(not(any(unix, windows)))]
+        let crashed = false;
+
         Ok(RunOutput {
             code: status.code().unwrap_or(-1),
             text,
+            crashed,
         })
     }
 }
@@ -294,4 +324,25 @@ pub fn parse_fstree(text: &str) -> Vec<String> {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RunOutput;
+
+    fn out(code: i32, crashed: bool) -> RunOutput {
+        RunOutput {
+            code,
+            text: String::new(),
+            crashed,
+        }
+    }
+
+    #[test]
+    fn crash_hint_only_for_abnormal_exit() {
+        assert!(out(1, false).crash_hint().is_none());
+        assert!(out(0, false).crash_hint().is_none());
+        let hint = out(-1, true).crash_hint().expect("crashed runs get a hint");
+        assert!(hint.contains("Download"), "hint should point at the Download button: {hint}");
+    }
 }
