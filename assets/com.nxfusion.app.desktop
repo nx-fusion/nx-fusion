@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NX Fusion
+Comment=Merge a base game, updates and add-ons into one tree
+Exec=nx-fusion %F
+Icon=com.nxfusion.app
+Terminal=false
+Categories=Utility;
+StartupWMClass=com.nxfusion.app

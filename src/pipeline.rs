@@ -197,10 +197,21 @@ fn human(bytes: u64) -> String {
 }
 
 fn exe_dir() -> PathBuf {
-    std::env::current_exe()
+    let dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(target_os = "macos")]
+    if dir.ends_with("Contents/MacOS") {
+        if let Some(bundle) = dir.parent().and_then(Path::parent) {
+            if bundle.extension().is_some_and(|ext| ext == "app") {
+                if let Some(parent) = bundle.parent() {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+    }
+    dir
 }
 
 fn with_exe(name: &str) -> String {
@@ -593,9 +604,9 @@ impl<'a> Engine<'a> {
     // Tree mapping
     // -----------------------------------------------------------------------
 
-    fn expected_tree(&self, nca: &Path, tik: Option<&Path>, basenca: Option<&Path>) -> Result<Vec<String>, String> {
+    fn expected_tree(&self, nca: &Path, tiks: &[PathBuf], basenca: Option<&Path>) -> Result<Vec<String>, String> {
         let mut args: Vec<String> = Vec::new();
-        if let Some(t) = tik {
+        for t in tiks {
             args.push("--tik".into());
             args.push(t.to_string_lossy().into_owned());
         }
@@ -609,6 +620,13 @@ impl<'a> Engine<'a> {
 
         let out = self.nt.run(&refs)?;
         if !out.ok() {
+            if let Some(hint) = out.crash_hint() {
+                return Err(format!(
+                    "nstool crashed while reading the file tree of {}.\n{hint}\n{}",
+                    nca.display(),
+                    out.tail(8)
+                ));
+            }
             return Err(format!(
                 "nstool could not read the file tree of {}.\n{}",
                 nca.display(),
@@ -624,6 +642,23 @@ impl<'a> Engine<'a> {
         }
         Ok(parse_fstree(&out.text))
     }
+}
+
+/// Tickets nstool needs to read one merged Program NCA: the update ticket when
+/// the update NCA is encrypted, plus the base ticket so nstool can decrypt the
+/// base RomFS that the update's BKTR patch references. NSP bases carry their
+/// own ticket; XCI bases are plaintext and need none.
+fn tree_tickets(update_tik: Option<&PathBuf>, base_tik: Option<&PathBuf>) -> Vec<PathBuf> {
+    let mut tickets: Vec<PathBuf> = Vec::new();
+    if let Some(t) = update_tik {
+        tickets.push(t.clone());
+    }
+    if let Some(t) = base_tik {
+        if !tickets.iter().any(|existing| existing == t) {
+            tickets.push(t.clone());
+        }
+    }
+    tickets
 }
 
 fn file_label(path: &Path) -> String {
@@ -963,13 +998,15 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
         update_program = Some(nca);
     }
 
-    if base_info.rights_id.is_empty() {
-        // Base NCA is plaintext (typical for XCI dumps) - nothing to do.
-    } else if update.is_some() && base_tik.is_none() {
-        log(
-            sink,
-            "    ! the base NCA is encrypted and has no ticket; merging may fail (a base XCI is preferred)",
-        );
+    // The base Program NCA is encrypted in .nsp dumps; its ticket lives in the
+    // same container. nstool needs it to read and merge the base RomFS, in
+    // addition to the update ticket.
+    if !base_info.rights_id.is_empty() && base_tik.is_none() {
+        return Err(format!(
+            "the base NCA is encrypted ({}) but no matching .tik was found in {}",
+            base_info.rights_id,
+            base.dir.display()
+        ));
     }
 
     // ---- expected trees (also drives progress + verification) --------------
@@ -977,11 +1014,12 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
     let mut expected_exefs: HashSet<String> = HashSet::new();
     let mut expected_romfs: HashSet<String> = HashSet::new();
 
-    let (tree_nca, tree_tik, tree_base) = match &update_program {
-        Some(p) => (p.clone(), update_tik.clone(), Some(base_program.clone())),
-        None => (base_program.clone(), base_tik.clone(), None),
+    let (tree_nca, tree_base) = match &update_program {
+        Some(p) => (p.clone(), Some(base_program.clone())),
+        None => (base_program.clone(), None),
     };
-    let program_tree = engine.expected_tree(&tree_nca, tree_tik.as_deref(), tree_base.as_deref())?;
+    let tree_tiks = tree_tickets(update_tik.as_ref(), base_tik.as_ref());
+    let program_tree = engine.expected_tree(&tree_nca, &tree_tiks, tree_base.as_deref())?;
     for path in &program_tree {
         if let Some((is_exefs, rel)) = tree_target(path) {
             if is_exefs {
@@ -1004,7 +1042,7 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
     // ---- reconstruct ------------------------------------------------------
     stage(sink, "Reconstructing merged RomFS");
     let mut args: Vec<String> = Vec::new();
-    if let Some(t) = &tree_tik {
+    for t in &tree_tiks {
         args.push("--tik".into());
         args.push(t.to_string_lossy().into_owned());
     }
@@ -1036,11 +1074,18 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
         .map_err(|e| if e == "cancelled" { e } else { format!("{e}") })?;
 
     if !run_out.ok() {
+        if let Some(hint) = run_out.crash_hint() {
+            return Err(format!(
+                "nstool crashed while extracting {}.\n{hint}\n{}",
+                tree_nca.display(),
+                run_out.tail(20)
+            ));
+        }
         return Err(format!("extraction failed:\n{}", run_out.tail(20)));
     }
     if run_out.text.contains("not readable") || run_out.text.contains("Failed to extract") {
         let hint = if run_out.text.contains("Base NCA") {
-            "\nThe base Program NCA could not be read. A base from an .nsp is encrypted; use the .xci base instead."
+            "\nThe base Program NCA could not be read. A ticket or key is missing for this dump."
         } else {
             "\nA ticket or key is missing for this dump."
         };
@@ -1100,7 +1145,7 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
                 ));
             }
 
-            let tree = engine.expected_tree(&nca, tik.as_deref(), None)?;
+            let tree = engine.expected_tree(&nca, tik.as_slice(), None)?;
             let mut added: HashSet<String> = HashSet::new();
             for path in &tree {
                 if let Some((is_exefs, rel)) = tree_target(path) {
@@ -1314,7 +1359,23 @@ fn run_inner(engine: &Engine, inputs: &[PathBuf], started: Instant) -> Result<Re
 
 #[cfg(test)]
 mod tests {
-    use super::{only_previous_output, zip_name};
+    use super::{only_previous_output, tree_tickets, zip_name};
+    use std::path::PathBuf;
+
+    #[test]
+    fn tree_tickets_pair_update_and_base() {
+        let update = PathBuf::from("update.tik");
+        let base = PathBuf::from("base.tik");
+        assert_eq!(
+            tree_tickets(Some(&update), Some(&base)),
+            vec![update.clone(), base.clone()]
+        );
+        assert_eq!(tree_tickets(None, Some(&base)), vec![base.clone()]);
+        assert_eq!(tree_tickets(Some(&update), None), vec![update.clone()]);
+        assert!(tree_tickets(None, None).is_empty());
+        // A plaintext update has no ticket; the base ticket must not be repeated.
+        assert_eq!(tree_tickets(Some(&base), Some(&base)), vec![base.clone()]);
+    }
 
     #[test]
     fn previous_output_accepts_aoc_folders() {

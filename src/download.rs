@@ -6,7 +6,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-pub const NSTOOL_VERSION: &str = "1.9.2";
+/// nx-fusion build of nstool: upstream 1.9.2 plus the empty-BKTR-subsection fix.
+pub const NSTOOL_VERSION: &str = "1.9.2-nxf1";
 
 pub enum Progress {
     Status(String),
@@ -15,27 +16,26 @@ pub enum Progress {
     Failed(String),
 }
 
+// Assets from https://github.com/nx-fusion/nstool/releases/tag/v1.9.2-nxf1.
+// The fork carries one fix on top of official 1.9.2 (see libpietendo
+// commit 478b65a); the name keeps the upstream version so the UI stays honest.
 fn asset_url() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok(concat!(
-            "https://github.com/jakcron/nstool/releases/download/v1.9.2/",
-            "nstool-v1.9.2-ubuntu_x86_64.zip"
+            "https://github.com/nx-fusion/nstool/releases/download/v1.9.2-nxf1/",
+            "nstool-v1.9.2-nxf1-ubuntu_x86_64.zip"
         )),
         ("windows", "x86_64") => Ok(concat!(
-            "https://github.com/jakcron/nstool/releases/download/v1.9.2/",
-            "nstool-v1.9.2-win_x64.zip"
-        )),
-        ("windows", "x86") => Ok(concat!(
-            "https://github.com/jakcron/nstool/releases/download/v1.9.2/",
-            "nstool-v1.9.2-win_x86.zip"
+            "https://github.com/nx-fusion/nstool/releases/download/v1.9.2-nxf1/",
+            "nstool-v1.9.2-nxf1-win_x64.zip"
         )),
         ("macos", "aarch64") => Ok(concat!(
-            "https://github.com/jakcron/nstool/releases/download/v1.9.2/",
-            "nstool-v1.9.2-macos_arm64.zip"
+            "https://github.com/nx-fusion/nstool/releases/download/v1.9.2-nxf1/",
+            "nstool-v1.9.2-nxf1-macos_arm64.zip"
         )),
         ("macos", "x86_64") => Ok(concat!(
-            "https://github.com/jakcron/nstool/releases/download/v1.9.2/",
-            "nstool-v1.9.2-macos_x86_64.zip"
+            "https://github.com/nx-fusion/nstool/releases/download/v1.9.2-nxf1/",
+            "nstool-v1.9.2-nxf1-macos_x86_64.zip"
         )),
         (os, arch) => Err(format!("no nstool build for {os}/{arch}")),
     }

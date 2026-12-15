@@ -1543,8 +1543,20 @@ fn card(title: &'static str, accent: u32, content: impl IntoElement) -> impl Int
 
 pub fn run(initial: Vec<PathBuf>) {
     gpui_ce_platform::application().run(move |cx: &mut gpui::App| {
+        cx.set_app_identity("com.nxfusion.app", "NX Fusion");
+        #[cfg(target_os = "linux")]
+        let icon = match image::load_from_memory(include_bytes!("../assets/icon.png")) {
+            Ok(image) => Some(std::sync::Arc::new(image.to_rgba8())),
+            Err(error) => {
+                eprintln!("failed to load application icon: {error}");
+                None
+            }
+        };
         let bounds = Bounds::centered(None, size(px(1060.), px(880.)), cx);
         let options = WindowOptions {
+            app_id: Some("com.nxfusion.app".into()),
+            #[cfg(target_os = "linux")]
+            icon,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(720.), px(520.))),
             titlebar: Some(TitlebarOptions {
