@@ -1,0 +1,189 @@
+name: Release
+
+# Builds the app for all four targets and attaches the zips to the GitHub
+# release for the pushed tag. The GitLab pipeline keeps building the Linux
+# job, but its Windows runner has no cargo on the service PATH and there is no
+# macOS runner, so GitHub-hosted runners are the release path.
+#
+# If the AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repository secrets exist,
+# each job also copies its zip to the nx-fusion-builds bucket, which is where
+# the download page points.
+#
+# workflow_dispatch runs the builds without publishing, for validation.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NSTOOL_VERSION: "1.9.2-nxf1"
+  NSTOOL_URL: "https://github.com/nx-fusion/nstool/releases/download/v1.9.2-nxf1"
+
+jobs:
+  linux-x64:
+    name: linux-x64
+    runs-on: ubuntu-24.04
+    env:
+      PLATFORM: linux-x64
+      TARGET: x86_64-unknown-linux-gnu
+      S3_BUCKET: nx-fusion-builds
+      AWS_ENDPOINT_URL: "https://s3.lowkeydevel.com"
+      AWS_REGION: garage
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libx11-xcb-dev libxcb-xkb-dev libfontconfig1-dev \
+            libfreetype-dev libasound2-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-$NSTOOL_VERSION-ubuntu_x86_64.zip"
+          mkdir -p nstool-pkg && unzip -q nstool.zip -d nstool-pkg
+          NSTOOL_BIN=nstool-pkg/nstool NSTOOL_LICENSES=nstool-pkg/licenses sh scripts/package.sh
+          sha256sum *.zip > SHA256SUMS
+      - name: Upload to S3
+        if: github.ref_type == 'tag' && env.AWS_ACCESS_KEY_ID != ''
+        run: |
+          for zip in *.zip; do
+            aws s3 cp "$zip" "s3://$S3_BUCKET/$zip" --endpoint-url "$AWS_ENDPOINT_URL"
+          done
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh "${{ github.ref_name }}" *.zip SHA256SUMS
+
+  win-x64:
+    name: win-x64
+    # GPUI compiles its shaders with the Windows DXBC compiler, so this cannot
+    # be cross-built on Linux.
+    runs-on: windows-latest
+    env:
+      PLATFORM: win-x64
+      S3_BUCKET: nx-fusion-builds
+      AWS_ENDPOINT_URL: "https://s3.lowkeydevel.com"
+      AWS_REGION: garage
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          Invoke-WebRequest -Uri "$env:NSTOOL_URL/nstool-$env:NSTOOL_VERSION-win_x64.zip" -OutFile nstool.zip
+          Expand-Archive -Path nstool.zip -DestinationPath nstool-pkg -Force
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/nx-fusion.exe, README.md dist/
+          Copy-Item nstool-pkg/nstool.exe dist/
+          Copy-Item nstool-pkg/licenses dist/licenses -Recurse
+          $zip = "nx-fusion-$env:PLATFORM-v$version.zip"
+          Compress-Archive -Path dist/* -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -Encoding ascii SHA256SUMS
+      - name: Upload to S3
+        if: github.ref_type == 'tag' && env.AWS_ACCESS_KEY_ID != ''
+        shell: pwsh
+        run: |
+          Get-ChildItem *.zip | ForEach-Object {
+            aws s3 cp $_.Name "s3://$env:S3_BUCKET/$($_.Name)" --endpoint-url "$env:AWS_ENDPOINT_URL"
+          }
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh "${{ github.ref_name }}" *.zip SHA256SUMS
+
+  mac-arm64:
+    name: osx-arm64
+    # Both macOS images are GA; macos-latest now points at macOS 26, whose
+    # queue for this account has been slow, so pin the 15 images.
+    runs-on: macos-15
+    env:
+      PLATFORM: osx-arm64
+      TARGET: aarch64-apple-darwin
+      S3_BUCKET: nx-fusion-builds
+      AWS_ENDPOINT_URL: "https://s3.lowkeydevel.com"
+      AWS_REGION: garage
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-$NSTOOL_VERSION-macos_arm64.zip"
+          mkdir -p nstool-pkg && unzip -q nstool.zip -d nstool-pkg
+          NSTOOL_BIN=nstool-pkg/nstool NSTOOL_LICENSES=nstool-pkg/licenses sh scripts/package.sh
+          shasum -a 256 *.zip > SHA256SUMS
+      - name: Upload to S3
+        if: github.ref_type == 'tag' && env.AWS_ACCESS_KEY_ID != ''
+        run: |
+          for zip in *.zip; do
+            aws s3 cp "$zip" "s3://$S3_BUCKET/$zip" --endpoint-url "$AWS_ENDPOINT_URL"
+          done
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh "${{ github.ref_name }}" *.zip SHA256SUMS
+
+  mac-x64:
+    name: osx-x64
+    runs-on: macos-15-intel
+    env:
+      PLATFORM: osx-x64
+      TARGET: x86_64-apple-darwin
+      S3_BUCKET: nx-fusion-builds
+      AWS_ENDPOINT_URL: "https://s3.lowkeydevel.com"
+      AWS_REGION: garage
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-$NSTOOL_VERSION-macos_x86_64.zip"
+          mkdir -p nstool-pkg && unzip -q nstool.zip -d nstool-pkg
+          NSTOOL_BIN=nstool-pkg/nstool NSTOOL_LICENSES=nstool-pkg/licenses sh scripts/package.sh
+          shasum -a 256 *.zip > SHA256SUMS
+      - name: Upload to S3
+        if: github.ref_type == 'tag' && env.AWS_ACCESS_KEY_ID != ''
+        run: |
+          for zip in *.zip; do
+            aws s3 cp "$zip" "s3://$S3_BUCKET/$zip" --endpoint-url "$AWS_ENDPOINT_URL"
+          done
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh "${{ github.ref_name }}" *.zip SHA256SUMS
