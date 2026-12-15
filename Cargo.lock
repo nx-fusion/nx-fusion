@@ -3820,7 +3820,7 @@ dependencies = [
 
 [[package]]
 name = "nx-fusion"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "embed-resource",
  "gpui-ce",
