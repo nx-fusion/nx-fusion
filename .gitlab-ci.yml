@@ -35,7 +35,7 @@ linux-x64:
     - apt-get install -y --no-install-recommends zip unzip pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libxcb-xkb-dev libfontconfig1-dev libfreetype-dev libasound2-dev libssl-dev
   script:
     - cargo build --release --locked --target $TARGET
-    - curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-$NSTOOL_VERSION-ubuntu_x86_64.zip"
+    - curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-v$NSTOOL_VERSION-ubuntu_x86_64.zip"
     - mkdir -p nstool-pkg && unzip -q nstool.zip -d nstool-pkg
     - NSTOOL_BIN=nstool-pkg/nstool NSTOOL_LICENSES=nstool-pkg/licenses sh scripts/package.sh
   artifacts:
@@ -54,7 +54,7 @@ win-x64:
     - cargo build --release --locked
     - |
       $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-      Invoke-WebRequest -Uri "$env:NSTOOL_URL/nstool-$env:NSTOOL_VERSION-win_x64.zip" -OutFile nstool.zip
+      Invoke-WebRequest -Uri "$env:NSTOOL_URL/nstool-v$env:NSTOOL_VERSION-win_x64.zip" -OutFile nstool.zip
       Expand-Archive -Path nstool.zip -DestinationPath nstool-pkg -Force
       New-Item -ItemType Directory -Force dist | Out-Null
       Copy-Item target/release/nx-fusion.exe, README.md dist/
@@ -77,7 +77,7 @@ mac-arm64:
   script:
     - rustup target add $TARGET
     - cargo build --release --locked --target $TARGET
-    - curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-$NSTOOL_VERSION-macos_arm64.zip"
+    - curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-v$NSTOOL_VERSION-macos_arm64.zip"
     - mkdir -p nstool-pkg && unzip -q nstool.zip -d nstool-pkg
     - NSTOOL_BIN=nstool-pkg/nstool NSTOOL_LICENSES=nstool-pkg/licenses sh scripts/package.sh
   artifacts:
@@ -95,7 +95,7 @@ mac-x64:
   script:
     - rustup target add $TARGET
     - cargo build --release --locked --target $TARGET
-    - curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-$NSTOOL_VERSION-macos_x86_64.zip"
+    - curl -fsSL -o nstool.zip "$NSTOOL_URL/nstool-v$NSTOOL_VERSION-macos_x86_64.zip"
     - mkdir -p nstool-pkg && unzip -q nstool.zip -d nstool-pkg
     - NSTOOL_BIN=nstool-pkg/nstool NSTOOL_LICENSES=nstool-pkg/licenses sh scripts/package.sh
   artifacts:
